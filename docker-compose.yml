@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: filevault-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: filevault_db
+      POSTGRES_USER: vault_user
+      POSTGRES_PASSWORD: vault_secret_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U vault_user -d filevault_db" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:
+    driver: local

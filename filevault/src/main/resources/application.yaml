@@ -1,0 +1,91 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: filevault
+
+  # ======================================================
+  # 1. PostgreSQL DataSource & HikariCP Connection Pool
+  # ======================================================
+  datasource:
+    url: jdbc:postgresql://localhost:5432/filevault_db
+    username: vault_user
+    password: vault_secret_password
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 5
+      idle-timeout: 300000 # 5 minutes
+      connection-timeout: 20000 # 20 seconds
+      max-lifetime: 1200000 # 20 minutes
+
+  # ======================================================
+  # 2. JPA & Hibernate Configuration
+  # ======================================================
+  jpa:
+    database-platform: org.hibernate.dialect.PostgreSQLDialect
+    hibernate:
+      ddl-auto: validate # Never 'update' in production. Flyway manages schema.
+    show-sql: false
+    open-in-view: false # Production safety: Prevents DB connection hoarding
+    properties:
+      hibernate:
+        format_sql: true
+
+  # ======================================================
+  # 3. Flyway Database Migrations
+  # ======================================================
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+
+  # ======================================================
+  # 4. Servlet Multipart File Upload Limits
+  # ======================================================
+  servlet:
+    multipart:
+      enabled: true
+      max-file-size: 50MB # Maximum size for a single file upload
+      max-request-size: 200MB # Maximum combined size for multi-file uploads
+
+# ========================================================
+# 5. Production Observability & Health Checks
+# ========================================================
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+
+# ========================================================
+# 6. Swagger / OpenAPI 3 Documentation
+# ========================================================
+springdoc:
+  api-docs:
+    path: /api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+    operations-sorter: alpha
+    tags-sorter: alpha
+
+# ========================================================
+# 7. Custom File Vault Domain Settings
+# ========================================================
+filevault:
+  storage:
+    upload-dir: ./storage # Path on disk where CAS files are saved
+  quota:
+    default-user-quota-bytes: 10485760 # 10 MB default quota per user (per spec)
+  rate-limit:
+    capacity: 2 # Max burst: 2 requests
+    refill-tokens: 2 # Refill tokens
+    refill-duration-seconds: 1 # Refill period: 1 second (2 req/sec per spec)
+  jwt:
+    # 256-bit cryptographically secure signing secret
+    secret: 9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b
+    expiration-ms: 86400000 # 24 hours in milliseconds
