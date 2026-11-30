@@ -14,7 +14,7 @@
    The agent is strictly restricted to editing ONLY the following project documentation and tracking files when updating project progress, error logs, or architectural notes:
    - `ERROR_TRACKER.md`
    - `MISC.md` and any sequential misc overflow files (`MISC_1.md`, `MISC_2.md`, etc.)
-   - `NOTES.md` and any sequential notes overflow files (`NOTES_1.md`, `NOTES_2.md`, `NOTES_3.md`, `NOTES_4.md`, etc.)
+   - `NOTES.md` and any sequential notes overflow files (`NOTES_1.md`, `NOTES_2.md`, `NOTES_3.md`, `NOTES_4.md`, `NOTES_5.md`, etc.)
    - `PRODUCTION_SETUP_GUIDE.md`
    - `PROGRESS_TRACKER.md`
    - `PROJECT_BLUEPRINT_AND_CONCEPTS.md`
@@ -53,8 +53,8 @@
    - Never skip a file — if a file is provided, its full explanation MUST be written before moving to the next step.
 
 7. **SEQUENTIAL NOTES MANAGEMENT RULE**:
-   - As the project grows, notes are partitioned into sequential files (`NOTES.md` -> `NOTES_1.md` -> `NOTES_2.md` -> `NOTES_3.md` -> `NOTES_4.md` ...).
-   - Any agent working on the project must write new explanations into the **latest active notes file** (currently **`NOTES_4.md`**).
+   - As the project grows, notes are partitioned into sequential files (`NOTES.md` -> `NOTES_1.md` -> `NOTES_2.md` -> `NOTES_3.md` -> `NOTES_4.md` -> `NOTES_5.md` ...).
+   - Any agent working on the project must write new explanations into the **latest active notes file** (currently **`NOTES_5.md`**).
    - Do NOT overwrite or append to earlier closed notes files once a newer notes file has been designated.
 
 8. **SEQUENTIAL MISC Q&A ARCHIVE RULE**:

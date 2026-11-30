@@ -21,8 +21,8 @@
 
 ## 🚦 Current Status
 - **Current Phase**: Phase 7 — Admin Panel & Audit Logging
-- **Last Completed Step**: **Step 55: Admin System Analytics & Oversight Service (`AdminService.java`)**
-- **Next Immediate Step When Resuming**: **Step 56: Admin REST Controller (`AdminController.java`)**
+- **Last Completed Step**: **Step 56: Admin REST Controller (`AdminController.java`)**
+- **Next Immediate Step When Resuming**: **Step 57: Audit Event Entity (`AuditLog.java`)**
 
 ---
 
@@ -393,6 +393,12 @@
   - **Key Features**: Admin-only service providing platform-wide CAS deduplication analytics (`getSystemStorageStats`), paginated user/file listings (`Page<T>` + `Pageable`), user storage quota updates, and moderation file deletion with quota refund and CAS pruning.
   - **Concept Mastered**: Pagination (`Page<T>`, `Pageable`); Java method references (`FileResponse::fromEntity`); `Optional.orElseThrow` vs `if/else` null handling; static factory `fromEntity` pattern.
 
+- [x] **Step 56: Admin REST Controller (`AdminController.java`)**
+  - **Date Completed**: 2026-11-30
+  - **File**: `filevault/src/main/java/com/filevault/modules/admin/controller/AdminController.java`
+  - **Key Features**: Exposes `/api/v1/admin/**` endpoints restricted to `ROLE_ADMIN`; provides global CAS stats (`/stats`), paginated user & file listings (`/users`, `/files`), quota adjustments (`PATCH /users/{userId}/quota`), and moderation file deletion (`DELETE /files/{fileId}`).
+  - **Concept Mastered**: `@PageableDefault` query parameter binding; RBAC enforcement on `/api/v1/admin/**` via Spring Security.
+
 ---
 
 ## 📋 Roadmap Checklist
@@ -465,7 +471,7 @@
 
 ### Phase 7: Admin Panel & Audit Logging
 - [x] Step 55: `AdminService.java` (System-wide analytics & file oversight)
-- [ ] Step 56: `AdminController.java` (Admin REST endpoints /api/v1/admin)
+- [x] Step 56: `AdminController.java` (Admin REST endpoints /api/v1/admin)
 - [ ] Step 57: `AuditLog.java` (Audit event entity)
 - [ ] Step 58: `AuditLogRepository.java` (Audit queries)
 - [ ] Step 59: `AuditService.java` (Asynchronous audit event recorder)

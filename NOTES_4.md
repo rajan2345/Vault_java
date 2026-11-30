@@ -841,6 +841,11 @@ The REST controller exposing `/api/v1/admin/**` endpoints for platform-wide stor
 5. **`deleteAnyFile(@PathVariable UUID fileId)` (`DELETE /api/v1/admin/files/{fileId}`)**:
    - Extracts `fileId` from the URL path and calls `adminService.deleteAnyFile(fileId)`.
 
+---
+
+> 📌 *Note: This document has concluded. Project documentation and step-by-step breakdowns continue in the active notes file: [NOTES_5.md](file:///home/rzn/Projects/filevault_java/NOTES_5.md).*
+
+
 
 
 
