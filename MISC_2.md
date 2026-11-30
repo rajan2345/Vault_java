@@ -354,5 +354,262 @@ In Java NIO (`java.nio.file`):
    - If `referenceCount > 0`: Another user still owns a copy of that file $\rightarrow$ **DO NOT delete from disk!**
    - If `referenceCount == 0`: Nobody on the system points to that file anymore $\rightarrow$ **Call `storageService.delete(...)` to permanently erase the physical file from disk!**
 
+---
+
+Q-37: In `FileService.java`, what does `.stream()` do, and why are we using `.map(...)` when the return type is `List<FolderSummary>`? I don't understand `folders.stream().map(f -> new FolderSummary(...)).toList();`.
+
+### 1. First, Look at the Input Type vs. Output Type
+- **`folders`** is **NOT** a `List<FolderSummary>`—it is a **`List<Folder>`** (raw JPA database entities returned by `folderRepository`).
+- The method must return **`List<FolderSummary>`** (safe, lightweight DTO records).
+- So we have a list of **A** (`Folder`), and we need to convert every single item into **B** (`FolderSummary`)!
+
+### 2. What `.stream()`, `.map(...)`, and `.toList()` Do (The Conveyor Belt Analogy)
+
+Think of a factory assembly line:
+1. **`.stream()`** puts every `Folder` from the `folders` box onto a **moving conveyor belt** (`Stream<Folder>`), one by one.
+2. **`.map(...)`** *(Note: This has NOTHING to do with `HashMap`!)* In Java Streams, **`map` means "Transform"**:
+   - Each `Folder f` enters the machine on the left.
+   - The lambda `f -> new FolderSummary(...)` turns it into a `FolderSummary` record on the right.
+3. **`.toList()`** scoops all the finished `FolderSummary` objects off the end of the belt into a new `List<FolderSummary>`.
+
+```text
+  List<Folder>  ──► .stream() ──► [f1, f2, f3] ──► .map(f -> FolderSummary) ──► .toList() ──► List<FolderSummary>
+```
+
+### 3. Equivalent Classic Java `for` Loop
+Those 5 lines do the **exact same thing** as this traditional `for` loop:
+
+```java
+List<FolderSummary> result = new ArrayList<>();
+for (Folder f : folders) {
+    result.add(new FolderSummary(
+            f.getId(),
+            f.getName(),
+            f.getParent() != null ? f.getParent().getId() : null,
+            f.getCreatedAt()
+    ));
+}
+return result;
+```
+
+Using `.stream().map(...).toList()` is simply the modern, concise Java way to write that exact transformation loop!
+
+---
+
+Q-38: What is `@PathVariable` in Spring MVC, and how does it differ from `@RequestParam`, `@ModelAttribute`, and `@RequestBody`?
+
+### 1. What Does `@PathVariable` Do?
+
+When a client requests a specific file by its ID:
+```http
+GET /api/v1/files/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d
+```
+In `FileController.java`, we write:
+```java
+@GetMapping("/{id}")
+public ResponseEntity<ApiResponse<FileResponse>> getFileMetadata(@PathVariable UUID id, ...)
+```
+- The `{id}` inside `@GetMapping("/{id}")` is a **URL placeholder**.
+- **`@PathVariable`** tells Spring MVC: *"Grab the value sitting in `{id}` directly out of the URL path itself, convert that string into a `UUID`, and pass it into the `id` parameter!"*
+
+### 2. Comparison of All 4 Spring MVC Input Annotations
+
+| Annotation | Where Data Comes From in HTTP | Example URL / Request |
+| :--- | :--- | :--- |
+| **`@PathVariable`** | **Inside the URL path** (`/{id}`) | `GET /api/v1/files/9b1deb4d-...` |
+| **`@RequestParam`** | **After `?` in URL** or multipart form | `GET /api/v1/files?folderId=123` |
+| **`@ModelAttribute`** | **Multiple `?key=value` query params** bound into a DTO object | `GET /api/v1/files/search?filename=tax&minSize=1024` |
+| **`@RequestBody`** | **Inside the JSON request body** | `POST /api/v1/auth/register` + `{"username": "alice"}` |
+
+---
+
+Q-39: Walk through the entire `searchFiles` flow step-by-step from URL to database and back.
+
+Suppose Alice sends this HTTP request:
+```http
+GET /api/v1/files/search?filename=resume&minSize=1024&page=0&size=20&sort=createdAt,desc
+```
+
+Here is the exact 5-step journey through our codebase:
+
+```text
+  [1. FileController.searchFiles]
+      - @ModelAttribute binds `?filename=resume&minSize=1024` into `FileSearchCriteria`
+        (all other fields like `mimeType`, `visibility`, `folderId` stay `null`).
+      - @Valid checks `@Min(0)` on `minSize`.
+      - @PageableDefault captures `page=0, size=20, sort=createdAt DESC` into `Pageable`.
+            │
+            ▼
+  [2. FileService.searchFiles]
+      - Fetches Alice's `User` entity to get `user.getId()` (security isolation!).
+      - Passes all filter fields into `UserFileSpecification.withFilters(...)`.
+            │
+            ▼
+  [3. UserFileSpecification.withFilters]
+      - Skips every `null` field (`mimeType`, `visibility`, `folderId`, `maxSize`, dates).
+      - Builds a dynamic SQL recipe ONLY for the 3 non-null filters:
+        `WHERE user_id = ? AND LOWER(filename) LIKE '%resume%' AND file_size_bytes >= 1024`
+            │
+            ▼
+  [4. UserFileRepository.findAll(spec, pageable)]
+      - Hibernate executes the dynamic SQL query against PostgreSQL with:
+        `ORDER BY created_at DESC LIMIT 20 OFFSET 0`
+      - Returns `Page<UserFile>` (the 20 matching entities + total count & total pages).
+            │
+            ▼
+  [5. .map(FileResponse::fromEntity)]
+      - Transforms each `UserFile` entity inside the `Page` into a safe `FileResponse` DTO.
+      - Wrapped in `ApiResponse` and serialized to JSON for the client!
+```
+
+---
+
+Q-40: In `ShareService.java`, what is `public record ShareSummary`, and why is there a `static` method inside it returning `ShareSummary` (the same name)?
+
+### 1. What is a `record` in Java?
+Introduced in Java 16, a **`record`** is simply a **compact shorthand for an immutable data-carrier class**.
+
+Normally, to make an immutable DTO class in Java, you have to write 35 lines of boilerplate (class declaration, `private final` fields, constructor, getters). With `record`, you write 1 header:
+```java
+public record ShareSummary(
+        UUID id,
+        UUID fileId,
+        String filename,
+        String sharedWithUsername,
+        SharePermission permission,
+        Instant createdAt) { ... }
+```
+Java's compiler **automatically generates**:
+1. `private final` fields for every component.
+2. A public constructor taking all 6 fields.
+3. Public accessor methods (`id()`, `fileId()`, `filename()`, etc.).
+4. `equals()`, `hashCode()`, and `toString()`.
+
+### 2. Why Is There a `static` Method Inside Returning `ShareSummary`?
+Because a `record` is still just a special kind of Java `class`, you are allowed to put **static factory methods** inside it—just like we did in `FileResponse.fromEntity(...)` or `AuthResponse.of(...)`!
+- `public static ShareSummary fromEntity(FileShare share)` is a helper factory method that belongs to the `ShareSummary` type itself.
+- It takes a raw JPA `FileShare` entity and manufactures a `ShareSummary` instance (`new ShareSummary(...)`) in one clean call: `ShareSummary.fromEntity(saved)`.
+
+---
+
+Q-41: In `ShareService.downloadSharedFile`, why do we enter `if (!isOwner && !isPublic)` when both `isOwner` and `isPublic` are `false`? Why are we "sharing" the file when both are false?
+
+### 1. Crucial Distinction: We Are **Checking Download Permission**, NOT Sharing!
+Notice which method this `if` statement lives inside:
+`public FileDownload downloadSharedFile(String requesterUsername, UUID fileId)`
+
+When Bob tries to **download** a file, there are only **3 ways** he is allowed to download it:
+1. **He is the Owner** (`isOwner == true`) $\rightarrow$ Allowed immediately!
+2. **The file is Public** (`isPublic == true`) $\rightarrow$ Allowed immediately!
+3. **It was explicitly shared with him with `DOWNLOAD` permission** (`FileShare` row exists in PostgreSQL).
+
+### 2. Why `if (!isOwner && !isPublic)` Makes Complete Sense
+Look at the boolean condition:
+- **`!isOwner`**: "You are **NOT** the owner..."
+- **`&& !isPublic`**: "...**AND** the file is **NOT** public!"
+
+So if **BOTH** are false, it means you don't own the file and it isn't public—therefore, **the ONLY remaining way we can let you download it is by checking the `file_shares` table!**
+
+```text
+  Requester wants to download fileId
+         │
+         ├── Is Owner OR Is Public? ──► YES ──► Skip check, allow download!
+         │
+         └── NO (!isOwner && !isPublic)
+                │
+                ▼
+             Check `file_shares` table for (fileId, requesterId):
+                ├── No row found?               ──► Throw 403 Forbidden!
+                ├── Permission == READ only?    ──► Throw 403 Forbidden!
+                └── Permission == DOWNLOAD?     ──► Allow download!
+```
+
+---
+
+Q-42: What is the meaning of a "paginated list" (`Page<T>` and `Pageable`)?
+
+### 1. The Real-World Analogy: Google Search Results
+Imagine there are **100,000 files** in the database.
+- If an admin opens the dashboard and the server tries to load all 100,000 files into one giant `List` at once, the server runs out of RAM and the browser freezes!
+- Instead, just like Google Search shows **"Page 1 of 5,000 (20 results per page)"**, we split the data into small chunks called **pages**.
+
+### 2. What `Pageable` and `Page<T>` Mean
+- **`Pageable` (The Request)**: Tells the database *which* slice you want (e.g., `page = 0`, `size = 20`, `sort = newest first`).
+- **`Page<T>` (The Response)**: A smart wrapper containing:
+  1. The 20 items for the current page.
+  2. `totalElements` (e.g., 100,000 total files in the database).
+  3. `totalPages` (e.g., 5,000 total pages).
+  4. `number` (which page you are currently on).
+
+---
+
+Q-43: Explain `return userFileRepository.findAll(pageable).map(FileResponse::fromEntity);` in simple terms, especially `.map(...)` and `::`.
+
+Let's break this 1-line expression into **3 simple steps**:
+
+```java
+// Step 1: Fetch ONE page of database entities (UserFile) from PostgreSQL
+Page<UserFile> entityPage = userFileRepository.findAll(pageable);
+
+// Step 2: Convert every UserFile entity in that page into a safe FileResponse DTO
+Page<FileResponse> dtoPage = entityPage.map(userFile -> FileResponse.fromEntity(userFile));
+
+// Step 3: Return the converted page
+return dtoPage;
+```
+
+### What Does `FileResponse::fromEntity` (`::`) Mean?
+The double colon **`::`** is called a **Method Reference**. It is just a shorter way to write a lambda when the lambda only passes its input straight into an existing method:
+- **Lambda version**: `userFile -> FileResponse.fromEntity(userFile)`
+- **Shorter `::` version**: `FileResponse::fromEntity`
+
+Both mean the exact same thing: *"For each `UserFile` in this page, pass it to `FileResponse.fromEntity(...)` and put the resulting `FileResponse` into the new `Page`."*
+
+---
+
+Q-44: Explain `.orElseThrow(() -> new ResourceNotFoundException("User not found with id: " + userId));` — why do we instantiate an object (`new`) just to throw an error, and is there a simpler `if/else` way?
+
+### 1. Why Do We Need `new ResourceNotFoundException(...)` Just to Throw an Error?
+In Java, **you cannot `throw` a plain text string** like `throw "User not found";`.
+Java's `throw` keyword **only accepts an object** that inherits from `Exception` / `Throwable`.
+
+Think of `new ResourceNotFoundException(...)` as **filling out an official Incident Report Form**:
+- The object carries TWO pieces of data:
+  1. The message: `"User not found with id: ..."`
+  2. The HTTP status code: `404 Not Found` (from `ResourceNotFoundException`).
+- When you `throw` that object, `GlobalExceptionHandler` catches it, reads the message and `404` status off it, and sends a clean JSON error response to the user!
+
+### 2. Why `.orElseThrow(() -> ...)` vs. the Simpler `if/else` Way?
+`userRepository.findById(userId)` returns `Optional<User>` (a box that might contain a `User` or might be empty).
+
+Here is the **simpler beginner `if/else` way** (100% valid Java!):
+```java
+Optional<User> optionalUser = userRepository.findById(userId);
+if (optionalUser.isEmpty()) {
+    throw new ResourceNotFoundException("User not found with id: " + userId);
+}
+User user = optionalUser.get();
+```
+
+And here is what `.orElseThrow(() -> ...)` does:
+- It combines those 5 lines into 1 line!
+- Why is there `() ->` before `new`? That lambda makes it **lazy**: if the user **IS** found (99% of the time), Java doesn't waste memory creating the `ResourceNotFoundException` object—it **only** creates it if the `Optional` box is empty!
+
+---
+
+Q-45: What is the meaning of `fromEntity` in `UserProfileResponse.fromEntity(saved)`?
+
+`fromEntity` is **NOT** a built-in Java or Spring keyword—it is simply a **method name we wrote ourselves** inside `UserProfileResponse.java` (Step 27)!
+
+Look at the two words:
+- **`Entity`**: `saved` is a `User` JPA Entity (the raw database object containing sensitive fields like `passwordHash`).
+- **`fromEntity(saved)`**: Literally reads in English as **"Build a `UserProfileResponse` FROM this `User` Entity"**!
+
+Inside `UserProfileResponse.java`, all `fromEntity(User user)` does is copy the safe fields (`id`, `username`, `email`, `role`, `storageQuotaBytes`, `usedStorageBytes`) into a new `UserProfileResponse` DTO while leaving out `passwordHash` so it never leaks to the browser.
+
+
+
+
+
 
 

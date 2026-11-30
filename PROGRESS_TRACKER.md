@@ -20,9 +20,9 @@
 ---
 
 ## 🚦 Current Status
-- **Current Phase**: Phase 5 — Core File Vault & Deduplication Engine
-- **Last Completed Step**: **Step 43: Local Disk CAS Storage Implementation (`LocalStorageServiceImpl.java`)**
-- **Next Immediate Step When Resuming**: **Step 44: File Metadata Response DTO (`FileResponse.java`)**
+- **Current Phase**: Phase 7 — Admin Panel & Audit Logging
+- **Last Completed Step**: **Step 55: Admin System Analytics & Oversight Service (`AdminService.java`)**
+- **Next Immediate Step When Resuming**: **Step 56: Admin REST Controller (`AdminController.java`)**
 
 ---
 
@@ -319,6 +319,80 @@
   - **Key Features**: Concrete local-disk CAS implementation of `StorageService`; Git-style 2-level directory sharding (`xx/yy/<sha256>`) preventing single-folder OS bottlenecks; idempotent writes skipping existing blobs; strict `.normalize()` + `.startsWith(rootLocation)` path-traversal defense; streaming `UrlResource` reads and `Files.deleteIfExists` physical disk deletion.
   - **Concept Mastered**: 2-level CAS directory sharding; path traversal security defense; Java NIO `Path` vs `Files.deleteIfExists` actual disk deletion behavior.
 
+- [x] **Step 44: File Metadata Response DTO (`FileResponse.java`)**
+  - **Date Completed**: 2026-11-26
+  - **File**: `filevault/src/main/java/com/filevault/modules/file/dto/FileResponse.java`
+  - **Key Features**: Sanitized response DTO for `UserFile` API payloads; flattens `sha256Hash` from `FileContent` and nullable `folderId`/`folderName` from `Folder`; static factory method `fromEntity(UserFile)` preventing lazy-loading errors and infinite JSON recursion.
+  - **Concept Mastered**: Flattening JPA entity graphs into safe API DTOs; null-safe ternary extraction for optional folder associations; dependency-ordered DTO creation prior to service layer.
+
+- [x] **Step 45: File Search & Filter Criteria DTO (`FileSearchCriteria.java`)**
+  - **Date Completed**: 2026-11-26
+  - **File**: `filevault/src/main/java/com/filevault/modules/file/dto/FileSearchCriteria.java`
+  - **Key Features**: Query-parameter binding DTO encapsulating optional search filters (`filename`, `mimeType`, `visibility`, `folderId`, `minSize`, `maxSize`, `createdAfter`, `createdBefore`); uses `@NoArgsConstructor` + `@Setter` for Spring MVC URL query string binding and `@Min(0)` validation on size bounds.
+  - **Concept Mastered**: Spring MVC HTTP GET query-parameter binding (`@NoArgsConstructor` + setters) vs JSON `@RequestBody` deserialization.
+
+- [x] **Step 46: Upload Summary & Deduplication Notice DTO (`UploadResponse.java`)**
+  - **Date Completed**: 2026-11-26
+  - **File**: `filevault/src/main/java/com/filevault/modules/file/dto/UploadResponse.java`
+  - **Key Features**: Upload response DTO wrapping `FileResponse` alongside CAS deduplication indicators (`deduplicated`, `bytesSaved`, `deduplicationNote`); static factory method `of(UserFile, boolean)` encapsulating bytes-saved calculation.
+  - **Concept Mastered**: Designing transparent API feedback for Content-Addressable Storage deduplication.
+
+- [x] **Step 47: Folder Creation Request DTO (`CreateFolderRequest.java`)**
+  - **Date Completed**: 2026-11-26
+  - **File**: `filevault/src/main/java/com/filevault/modules/file/dto/CreateFolderRequest.java`
+  - **Key Features**: Inbound validation DTO for virtual folder creation; enforces `@NotBlank`, `@Size(1..255)`, and `@Pattern` blocking slashes (`/` and `\`); optional `parentId` supporting root or nested directory creation.
+  - **Concept Mastered**: Regex-based path-character sanitization in Bean Validation DTOs.
+
+- [x] **Step 48: Core Vault & Deduplication Service (`FileService.java`)**
+  - **Date Completed**: 2026-11-28
+  - **File**: `filevault/src/main/java/com/filevault/modules/file/service/FileService.java`
+  - **Key Features**: Central vault orchestrator implementing quota enforcement, Apache Tika magic-byte MIME verification, streaming SHA-256 CAS deduplication, reference-counted deletion (`referenceCount == 0` triggers physical disk pruning), dynamic Criteria search, virtual folder CRUD, and storage statistics.
+  - **Concept Mastered**: Atomic CAS deduplication workflow; Java `record` types (`FileDownload`, `FolderSummary`); Java Streams `.stream().map(...).toList()` entity-to-DTO transformation; flushing `UserFile` deletion before `FileContent` pruning to satisfy `ON DELETE RESTRICT`.
+
+- [x] **Step 49: File Management REST Controller (`FileController.java`)**
+  - **Date Completed**: 2026-11-28
+  - **File**: `filevault/src/main/java/com/filevault/modules/file/controller/FileController.java`
+  - **Key Features**: Protected `/api/v1/files/**` REST API exposing multipart file upload, streaming `Resource` download with `Content-Disposition` attachment headers, metadata lookup, directory listing, paginated dynamic Criteria search (`@ModelAttribute` + `Pageable`), deletion, virtual folder CRUD, and deduplication stats.
+  - **Concept Mastered**: `@PathVariable` vs `@RequestParam` vs `@ModelAttribute` vs `@RequestBody`; multipart file uploads; Spring Data `Pageable` pagination; end-to-end dynamic search pipeline. Phase 5 is 100% complete!
+
+### Phase 6: Sharing, Access Control & Public Downloads
+- [x] **Step 50: Explicit File Share Entity (`FileShare.java`)**
+  - **Date Completed**: 2026-11-29
+  - **File**: `filevault/src/main/java/com/filevault/modules/share/entity/FileShare.java`
+  - **Key Features**: Join entity mapping `file_shares` table; connects `UserFile` and recipient `User` (`sharedWithUser`) with `SharePermission` (`READ`, `DOWNLOAD`); composite unique constraint `(file_id, shared_with_user_id)` preventing duplicate grants.
+  - **Concept Mastered**: Modeling many-to-many relationships with extra attributes via a dedicated Join Entity.
+
+- [x] **Step 51: File Share Repository (`FileShareRepository.java`)**
+  - **Date Completed**: 2026-11-29
+  - **File**: `filevault/src/main/java/com/filevault/modules/share/repository/FileShareRepository.java`
+  - **Key Features**: Spring Data JPA repository for `FileShare` supporting bidirectional lookups (`findByFileId`, `findBySharedWithUserId`), permission verification/upserts (`findByFileIdAndSharedWithUserId`), revocation (`deleteByFileIdAndSharedWithUserId`), and active-share existence checks (`existsByFileId`).
+  - **Concept Mastered**: Bidirectional join-table queries ("Shared By Me" vs "Shared With Me") and automatic visibility state cleanup.
+
+- [x] **Step 52: Share Request DTO (`ShareRequest.java`)**
+  - **Date Completed**: 2026-11-29
+  - **File**: `filevault/src/main/java/com/filevault/modules/share/dto/ShareRequest.java`
+  - **Key Features**: Inbound validation DTO accepting `targetUsername` (`@NotBlank`) and `SharePermission` (`@NotNull`); avoids exposing internal UUIDs to end users.
+  - **Concept Mastered**: `@NotBlank` (Strings) vs `@NotNull` (Enums/Objects) in Jakarta Bean Validation.
+
+- [x] **Step 53: File Sharing & Access Control Service (`ShareService.java`)**
+  - **Date Completed**: 2026-11-29
+  - **File**: `filevault/src/main/java/com/filevault/modules/share/service/ShareService.java`
+  - **Key Features**: Access-control and sharing engine supporting upsert user-to-user shares, permission enforcement (`READ` vs `DOWNLOAD`), share revocation with automatic `SHARED` -> `PRIVATE` fallback, visibility updates, and public/shared streaming downloads.
+  - **Concept Mastered**: Upsert persistence pattern; Java `record` types with static factory methods (`ShareSummary.fromEntity`); multi-condition authorization gates (`!isOwner && !isPublic`).
+
+- [x] **Step 54: Sharing & Public Download REST Controller (`ShareController.java`)**
+  - **Date Completed**: 2026-11-29
+  - **File**: `filevault/src/main/java/com/filevault/modules/share/controller/ShareController.java`
+  - **Key Features**: Exposes `/api/v1/shares/**` REST endpoints for user-to-user sharing, revocation, "Shared With Me" listing, HTTP `PATCH` visibility toggles, authenticated shared downloads, and unauthenticated public downloads (`/api/v1/shares/public/{fileId}/download`).
+  - **Concept Mastered**: HTTP `PATCH` for partial resource updates; separating authenticated vs `permitAll()` public routes in the same controller; DRY download response helper. Phase 6 is 100% complete!
+
+### Phase 7: Admin Panel & Audit Logging
+- [x] **Step 55: Admin System Analytics & Oversight Service (`AdminService.java`)**
+  - **Date Completed**: 2026-11-30
+  - **File**: `filevault/src/main/java/com/filevault/modules/admin/service/AdminService.java`
+  - **Key Features**: Admin-only service providing platform-wide CAS deduplication analytics (`getSystemStorageStats`), paginated user/file listings (`Page<T>` + `Pageable`), user storage quota updates, and moderation file deletion with quota refund and CAS pruning.
+  - **Concept Mastered**: Pagination (`Page<T>`, `Pageable`); Java method references (`FileResponse::fromEntity`); `Optional.orElseThrow` vs `if/else` null handling; static factory `fromEntity` pattern.
+
 ---
 
 ## 📋 Roadmap Checklist
@@ -375,19 +449,26 @@
 - [x] Step 41: `FolderRepository.java` (Folder hierarchy queries)
 - [x] Step 42: `StorageService.java` (Disk file read/write abstraction)
 - [x] Step 43: `LocalStorageServiceImpl.java` (Local disk storage implementation)
-- [ ] Step 44: `FileResponse.java` (Detailed file metadata DTO)
-- [ ] Step 45: `FileSearchCriteria.java` (Search & filter parameter DTO)
-- [ ] Step 46: `UploadResponse.java` (Upload summary & deduplication notice DTO)
-- [ ] Step 47: `CreateFolderRequest.java` (Folder creation request DTO)
-- [ ] Step 48: `FileService.java` (Core vault logic: dedup, upload, delete, stats)
-- [ ] Step 49: `FileController.java` (File management REST endpoints /api/v1/files)
+- [x] Step 44: `FileResponse.java` (Detailed file metadata DTO)
+- [x] Step 45: `FileSearchCriteria.java` (Search & filter parameter DTO)
+- [x] Step 46: `UploadResponse.java` (Upload summary & deduplication notice DTO)
+- [x] Step 47: `CreateFolderRequest.java` (Folder creation request DTO)
+- [x] Step 48: `FileService.java` (Core vault logic: dedup, upload, delete, stats)
+- [x] Step 49: `FileController.java` (File management REST endpoints /api/v1/files)
 
 ### Phase 6: Sharing, Access Control & Public Downloads
-- [ ] Steps 50–54: Sharing entities, permissions, public token links, and download counter
+- [x] Step 50: `FileShare.java` (Explicit user share entity)
+- [x] Step 51: `FileShareRepository.java` (Share queries)
+- [x] Step 52: `ShareRequest.java` (Share file DTO)
+- [x] Step 53: `ShareService.java` (Public/private/user sharing logic)
+- [x] Step 54: `ShareController.java` (Sharing REST endpoints /api/v1/shares)
 
 ### Phase 7: Admin Panel & Audit Logging
-- [ ] Steps 55–56: Admin controller & system-wide analytics
-- [ ] Steps 57–59: Asynchronous audit logging (AOP / Spring Events)
+- [x] Step 55: `AdminService.java` (System-wide analytics & file oversight)
+- [ ] Step 56: `AdminController.java` (Admin REST endpoints /api/v1/admin)
+- [ ] Step 57: `AuditLog.java` (Audit event entity)
+- [ ] Step 58: `AuditLogRepository.java` (Audit queries)
+- [ ] Step 59: `AuditService.java` (Asynchronous audit event recorder)
 
 ---
 
