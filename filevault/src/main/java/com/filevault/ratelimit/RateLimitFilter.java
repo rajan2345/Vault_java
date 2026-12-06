@@ -1,6 +1,6 @@
 package com.filevault.ratelimit;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.filevault.common.dto.ErrorResponse;
 import io.github.bucket4j.ConsumptionProbe;
 import jakarta.annotation.Nonnull;
@@ -70,6 +70,23 @@ public class RateLimitFilter extends OncePerRequestFilter {
      * response.
      */
     private final ObjectMapper objectMapper;
+
+    /**
+     * Excludes static Swagger UI documentation assets and Actuator health endpoints
+     * from API rate limiting so browser page loads are never blocked by parallel
+     * CSS/JS requests.
+     *
+     * @param request the incoming HTTP request
+     * @return {@code true} to bypass rate limiting for this path
+     */
+    @Override
+    protected boolean shouldNotFilter(@Nonnull HttpServletRequest request) {
+        String path = request.getRequestURI();
+        return path.startsWith("/swagger-ui")
+                || path.startsWith("/v3/api-docs")
+                || path.startsWith("/api-docs")
+                || path.startsWith("/actuator");
+    }
 
     /**
      * Inspects the incoming request, applies rate limit checks, and forwards or

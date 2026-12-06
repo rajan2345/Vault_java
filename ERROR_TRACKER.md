@@ -12,6 +12,8 @@ This document records technical issues, errors, environmental collisions, and bu
 | **ERR-002** | Phase 1 / Step 3 | Shell error: `fish: Unknown command: ./mvnw` | **RESOLVED** |
 | **ERR-003** | Phase 1 / Step 4 | Maven error: `No plugin found for prefix 'flywaydb'` | **RESOLVED** |
 | **ERR-004** | Phase 3 / Step 21 | Spring Security 7.x: `DaoAuthenticationProvider()` no-arg constructor and `setUserDetailsService()` undefined | **RESOLVED** |
+| **ERR-005** | Boot / Step 23 | Spring Boot 4.1.2: `No qualifying bean of type 'com.fasterxml.jackson.databind.ObjectMapper'` in `RateLimitFilter` | **RESOLVED** |
+| **ERR-006** | Boot / Testing | Swagger UI white screen: `RateLimitFilter` blocking `/swagger-ui/**` CSS/JS assets with 429 & `/api-docs` path mismatch | **FIX PROVIDED** |
 
 ---
 
@@ -46,6 +48,14 @@ This document records technical issues, errors, environmental collisions, and bu
   docker compose ps
   ```
   Container successfully started with status `Up (healthy)`.
+- **Recurrence & Permanent Fix (2026-12-01)**:
+  - **Why it returned**: The host `postgresql` systemd service was enabled on boot, so rebooting the machine automatically restarted native PostgreSQL on port `5432`.
+  - **Permanent Fix**: Stop it now AND disable it from auto-starting on future reboots:
+    ```bash
+    sudo systemctl stop postgresql
+    sudo systemctl disable postgresql
+    ```
+    *(Then run `docker compose up -d`.)*
 - **Key Takeaway / Production Best Practice**:
   In containerized microservice architectures, avoid running databases directly on development host daemons. Prefer Docker Compose to ensure clean isolation, predictable database configurations, and zero host contamination.
 
@@ -134,5 +144,49 @@ This document records technical issues, errors, environmental collisions, and bu
   ```
 - **Key Takeaway / Production Best Practice**:
   Modern Spring Security (version 7+) heavily favors constructor-based dependency injection over mutable JavaBean setters. When a dependency is strictly mandatory for a component to function (a `DaoAuthenticationProvider` cannot authenticate without a `UserDetailsService`), modern APIs enforce it at compile time through required constructor parameters.
+
+---
+
+### [ERR-005] Spring Boot 4.x: `No qualifying bean of type 'com.fasterxml.jackson.databind.ObjectMapper'`
+
+- **Date**: 2026-12-01
+- **Component**: Spring Boot 4.1.2 / Jackson 3 / `RateLimitFilter.java`
+- **Symptom**:
+  Application startup failed when creating `rateLimitFilter`:
+  ```text
+  Parameter 1 of constructor in com.filevault.ratelimit.RateLimitFilter required a bean of type 'com.fasterxml.jackson.databind.ObjectMapper' that could not be found.
+  ```
+- **Root Cause**:
+  Spring Boot 4.x upgraded from **Jackson 2** (`com.fasterxml.jackson.databind.ObjectMapper`) to **Jackson 3** (`tools.jackson.databind.ObjectMapper`). Spring Boot 4's auto-configuration creates a `tools.jackson.databind.ObjectMapper` bean in the `ApplicationContext`, **not** a Jackson 2 `com.fasterxml.jackson.databind.ObjectMapper` bean (which was only present on the classpath transitively via `jjwt-jackson`).
+- **Resolution**:
+  Update line 3 in `RateLimitFilter.java` to import Jackson 3's `ObjectMapper`:
+  ```java
+  import tools.jackson.databind.ObjectMapper;
+  ```
+- **Key Takeaway / Production Best Practice**:
+  When upgrading to Spring Boot 4.x, check package migrations for Jackson 3 (`tools.jackson.*` replaces `com.fasterxml.jackson.*` for Spring-managed JSON beans).
+
+---
+
+### [ERR-006] Swagger UI White Screen (`429 Rate Limit` on Static Assets & `/api-docs` Mismatch)
+
+- **Date**: 2026-12-01
+- **Component**: `RateLimitFilter.java`, `application.yaml`, `SecurityConfig.java`
+- **Symptom**:
+  Opening `http://localhost:8080/swagger-ui.html` in a browser rendered a blank white screen and logged multiple `429` warnings:
+  ```text
+  Rate limit violated by [ip:0:0:0:0:0:0:0:1]. Path: [/swagger-ui/swagger-ui.css]. Retry-After: [1]s
+  Rate limit violated by [ip:0:0:0:0:0:0:0:1]. Path: [/swagger-ui/swagger-ui-bundle.js]. Retry-After: [1]s
+  ```
+- **Root Cause**:
+  1. Loading Swagger UI in a browser fires ~8 parallel HTTP requests in the same millisecond to download HTML, CSS, JS bundles, and favicons. Because `RateLimitFilter` had a 2 req/sec limit and applied to all paths, requests 3–8 were blocked with `429 Too Many Requests`, leaving the page blank.
+  2. `application.yaml` configured `springdoc.api-docs.path: /api-docs`, whereas `SecurityConfig.java` permitted `/v3/api-docs/**`.
+- **Resolution**:
+  1. Override `shouldNotFilter(HttpServletRequest)` in `RateLimitFilter.java` to skip rate limiting for `/swagger-ui`, `/v3/api-docs`, `/api-docs`, and `/actuator`.
+  2. Update `springdoc.api-docs.path` in `application.yaml` to `/v3/api-docs` to match `SecurityConfig.java`.
+- **Key Takeaway / Production Best Practice**:
+  Always exempt static documentation assets (`/swagger-ui/**`, `/v3/api-docs/**`) and health probes (`/actuator/**`) from API rate limiters using `OncePerRequestFilter.shouldNotFilter(...)`.
+
+
 
 
