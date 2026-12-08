@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>C04: Stateless JWT RBAC &amp; Share Access Gate</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f1f5f9; --accent:#38bdf8; --ok:#22c55e; --bad:#ef4444; --border:#334155; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; padding:24px; }
+  .wrap { max-width:980px; margin:0 auto; }
+  nav a { color:var(--accent); text-decoration:none; margin-right:16px; font-size:14px; }
+  h1 { margin:12px 0 4px; font-size:24px; }
+  .sub { color:var(--muted); margin:0 0 18px; font-size:14px; }
+  .controls { display:flex; flex-wrap:wrap; gap:10px; margin-bottom:16px; align-items:center; }
+  select { background:var(--card); color:#fff; border:1px solid var(--border); padding:8px 12px; border-radius:8px; font-size:13px; }
+  .stage { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-bottom:16px; }
+  .box { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; font-size:13px; }
+  .box h3 { margin:0 0 8px; font-size:13px; text-transform:uppercase; color:var(--accent); }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:700; }
+  .pill.ok { background:rgba(34,197,94,.2); color:var(--ok); }
+  .pill.bad { background:rgba(239,68,68,.2); color:var(--bad); }
+  .feedback { background:#0b1220; border-left:4px solid var(--accent); padding:12px 14px; border-radius:6px; font-size:14px; }
+  code { background:#0f172a; padding:2px 6px; border-radius:4px; font-size:12px; color:#bae6fd; }
+  @media print { body { background:#fff; color:#000; } .box { border-color:#ccc; background:#fff; } select { display:none; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a href="../C04-stateless-jwt-rbac.md">&larr; Back to C04 Lesson</a>
+    <a href="../../filevault/guide.md">Study Guide</a>
+    <a href="../../filevault/interview-qa.md">Interview Q&amp;A</a>
+  </nav>
+  <h1>C04 Interactive: Stateless JWT RBAC &amp; Share Gate</h1>
+  <p class="sub">Goal: Trace how <code>JwtAuthenticationFilter</code>, <code>SecurityConfig</code>, and <code>ShareService</code> evaluate every request.</p>
+
+  <div class="controls">
+    <label>Caller:
+      <select id="caller" onchange="evaluateReq()">
+        <option value="owner">Alice (Owner, ROLE_USER, Valid JWT)</option>
+        <option value="bob_read">Bob (SharePermission.READ, Valid JWT)</option>
+        <option value="bob_dl">Bob (SharePermission.DOWNLOAD, Valid JWT)</option>
+        <option value="stranger">Charlie (No Share, Valid JWT)</option>
+        <option value="admin">Admin (ROLE_ADMIN, Valid JWT)</option>
+        <option value="anon">Anonymous (No JWT)</option>
+      </select>
+    </label>
+    <label>Endpoint:
+      <select id="endpoint" onchange="evaluateReq()">
+        <option value="shared_dl">GET /api/v1/shares/{id}/download</option>
+        <option value="public_dl">GET /api/v1/shares/public/{id}/download</option>
+        <option value="admin_stats">GET /api/v1/admin/stats</option>
+      </select>
+    </label>
+    <label>File Visibility:
+      <select id="vis" onchange="evaluateReq()">
+        <option value="SHARED">SHARED</option>
+        <option value="PUBLIC">PUBLIC</option>
+        <option value="PRIVATE">PRIVATE</option>
+      </select>
+    </label>
+  </div>
+
+  <div class="stage">
+    <div class="box"><h3>1. JwtAuthenticationFilter</h3><div id="s1"></div></div>
+    <div class="box"><h3>2. SecurityConfig Matcher</h3><div id="s2"></div></div>
+    <div class="box"><h3>3. Service Authorization Gate</h3><div id="s3"></div></div>
+  </div>
+
+  <div class="feedback" id="feedback"></div>
+</div>
+
+<script>
+function evaluateReq() {
+  const c = document.getElementById('caller').value;
+  const ep = document.getElementById('endpoint').value;
+  const vis = document.getElementById('vis').value;
+
+  const authed = c !== 'anon';
+  const role = c === 'admin' ? 'ROLE_ADMIN' : (authed ? 'ROLE_USER' : 'NONE');
+  document.getElementById('s1').innerHTML = authed
+    ? `<span class="pill ok">JWT VALID</span><br>Principal set in <code>SecurityContextHolder</code> (${role}).`
+    : `<span class="pill bad">NO TOKEN</span><br><code>SecurityContextHolder</code> stays empty.`;
+
+  let s2pass = false, s2msg = '';
+  if (ep === 'public_dl') { s2pass = true; s2msg = `<code>/api/v1/shares/public/**</code> is <code>permitAll()</code>.`; }
+  else if (ep === 'admin_stats') {
+    s2pass = role === 'ROLE_ADMIN';
+    s2msg = s2pass ? `<code>hasRole("ADMIN")</code> matched.` : `Blocked by <code>hasRole("ADMIN")</code> &rarr; <strong>401/403</strong>.`;
+  } else {
+    s2pass = authed;
+    s2msg = s2pass ? `<code>anyRequest().authenticated()</code> passed.` : `Blocked by <code>authenticated()</code> &rarr; <strong>401/403</strong>.`;
+  }
+  document.getElementById('s2').innerHTML = `<span class="pill ${s2pass?'ok':'bad'}">${s2pass?'PASS':'DENIED'}</span><br>${s2msg}`;
+
+  if (!s2pass) {
+    document.getElementById('s3').innerHTML = `Not reached (rejected in SecurityFilterChain).`;
+    document.getElementById('feedback').innerHTML = `Request stopped at <strong>SecurityConfig</strong> before reaching any Controller or Service.`;
+    return;
+  }
+
+  let s3pass = false, s3msg = '';
+  if (ep === 'admin_stats') { s3pass = true; s3msg = `Admin analytics returned (<code>200 OK</code>).`; }
+  else if (ep === 'public_dl') {
+    s3pass = vis === 'PUBLIC';
+    s3msg = s3pass ? `File is <code>PUBLIC</code> &rarr; streamed (<code>200 OK</code>).` : `<code>403 Forbidden</code>: visibility is ${vis}, not PUBLIC.`;
+  } else {
+    if (c === 'owner' || vis === 'PUBLIC') { s3pass = true; s3msg = `Allowed (${c==='owner'?'Owner':'PUBLIC'}) &rarr; <code>200 OK</code>.`; }
+    else if (c === 'bob_dl') { s3pass = true; s3msg = `<code>SharePermission.DOWNLOAD</code> verified &rarr; <code>200 OK</code>.`; }
+    else if (c === 'bob_read') { s3pass = false; s3msg = `<code>403 Forbidden</code>: Bob only has <code>READ</code>, not <code>DOWNLOAD</code>.`; }
+    else { s3pass = false; s3msg = `<code>403 Forbidden</code>: no share grant for caller (IDOR blocked).`; }
+  }
+  document.getElementById('s3').innerHTML = `<span class="pill ${s3pass?'ok':'bad'}">${s3pass?'200 OK':'403 FORBIDDEN'}</span><br>${s3msg}`;
+  document.getElementById('feedback').innerHTML = s3pass
+    ? `<strong>Allowed:</strong> Passed stateless JWT, SecurityFilterChain, and ShareService authorization.`
+    : `<strong>Blocked:</strong> Defense-in-depth stopped unauthorized access cleanly.`;
+}
+evaluateReq();
+</script>
+</body>
+</html>

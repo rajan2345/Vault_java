@@ -1,0 +1,163 @@
+# Target Resume & Interview Q&A: Secure File Vault
+
+> Below are **target SDE-1 resume bullets** and **first-person spoken interview answers** grounded strictly in the implemented backend codebase (`filevault/`). Review and master the underlying [Backend Study Guide](./guide.md) before using them in live interviews.
+> **Analysis Scope**: Backend REST API (`Java 27`, `Spring Boot 4.1.2`, `PostgreSQL 16`, `Flyway`, `Spring Security`, `Bucket4j`, `Apache Tika`).
+
+---
+
+## Project Summary (Resume-Ready)
+
+Built a multi-user **Secure File Vault** REST API supporting deduplicated file storage, hierarchical folders, dynamic multi-criteria search, granular user-to-user sharing, and admin storage analytics. Designed for stateless horizontal auth, magic-byte upload inspection, and zero-duplicate physical persistence.
+
+### Tech Stack
+Java 27 + Spring Boot + Spring Security (JWT) + PostgreSQL + Flyway + Apache Tika + Bucket4j
+
+---
+
+## Resume Bullets (SDE-1 Target)
+
+- **Content-Addressable Storage (CAS) Deduplication & Safe Deletion:** Separated logical file metadata (`user_files`) from physical blob records (`file_contents`) indexed by streaming SHA-256 digests (`HashUtils`) and sharded disk paths (`ab/cd/<hash>`), eliminating duplicate disk writes on identical uploads across users while enforcing quota accounting and reference-counted garbage collection (`ON DELETE RESTRICT` + explicit `flush()` before physical unlink when `reference_count == 0`).
+- **Magic-Byte Upload Verification:** Integrated an `Apache Tika` singleton (`MimeTypeDetector`) using `8 KB` `BufferedInputStream` `mark`/`reset` stream rewinding to inspect binary file headers before hashing and persistence, capturing true `actual_mime_type` alongside client-declared headers without buffering entire files in memory.
+- **Per-Identity Token-Bucket Rate Limiting:** Implemented a `Bucket4j` `OncePerRequestFilter` (`RateLimitFilter`) placed after `JwtAuthenticationFilter` in the Spring Security chain to throttle requests per authenticated username (`user:<name>`) or proxy-aware client IP (`X-Forwarded-For`), short-circuiting bursts with HTTP `429 Too Many Requests`, `Retry-After` headers, and RFC 7807 JSON error bodies while bypassing `/swagger-ui` and `/actuator` static assets.
+- **Stateless JWT Security & Granular Sharing:** Built stateless HMAC-signed JWT authentication (`SessionCreationPolicy.STATELESS`), `BCrypt` password hashing, `ROLE_ADMIN` endpoint isolation, and `ShareService` access gates distinguishing owner, `PUBLIC`, `READ`, and `DOWNLOAD` permissions with atomic download-counter tracking.
+- **Dynamic Search & Compliance Schema:** Modeled versioned `PostgreSQL` migrations via `Flyway` (`V1__initial_schema.sql`), dynamic multi-filter search via JPA `Specification` (`UserFileSpecification`), and a non-repudiation `audit_logs` data layer (`AuditService`, `AuditLogRepository`) for paginated user/file activity queries.
+
+---
+
+## Resume $\rightarrow$ Interview Expansion Map
+
+| Pillar ID | Bullet Title | Resume Trigger Keywords | Main Interviewer Question | Q# | Core Lesson |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **B1** | CAS Deduplication & Safe Deletion | `user_files`, `file_contents`, `SHA-256`, `reference_count` | Why split metadata and physical blobs, and how do you delete safely? | **Q1, Q2** | [C01](../guide-backend/C01-cas-deduplication.md) |
+| **B2** | Magic-Byte Upload Verification | `Apache Tika`, `mark/reset`, `actual_mime_type` | How do you inspect magic bytes without consuming the upload stream? | **Q3** | [C02](../guide-backend/C02-tika-mime-validation.md) |
+| **B3** | Token-Bucket Rate Limiting | `Bucket4j`, `RateLimitFilter`, `429`, `Retry-After` | Why put `RateLimitFilter` after `JwtAuthenticationFilter`? | **Q4** | [C03](../guide-backend/C03-bucket4j-rate-limiting.md) |
+| **B4** | Stateless JWT & Granular Sharing | `SessionCreationPolicy.STATELESS`, `READ` vs `DOWNLOAD` | How do stateless JWT auth and share permissions enforce access? | **Q5, Q6** | [C04](../guide-backend/C04-stateless-jwt-rbac.md) |
+| **B5** | Dynamic Search & Audit Schema | `Flyway`, `Specification`, `audit_logs` | How does dynamic filtering work without SQL injection, and how is audit logging structured? | **Q7** | [C05](../guide-backend/C05-async-audit-and-search.md) |
+
+---
+
+## Interview Questions & Spoken Answers
+
+### Q1 Why separate `user_files` and `file_contents` in CAS?
+- **Pillar**: B1
+- **Trigger**: *"Separated logical file metadata (`user_files`) from physical blob records (`file_contents`)"*
+- **Evaluates**: Data modeling, deduplication mechanics, and schema constraints
+- **Study Link**: [C01 CAS Deduplication](../guide-backend/C01-cas-deduplication.md)
+
+**Interviewer Question**: Why didn't you just store a `file_path` column directly on a single `files` table? How does your two-table design handle two users uploading the exact same PDF with different names?
+
+**Spoken Answer**:
+If we stored `file_path` directly on one table, two users uploading the same 10 MB PDF would either write 20 MB to disk or share one row and break when one user renames or deletes their copy. Splitting into `file_contents` (physical layer) and `user_files` (logical layer) solves both. `file_contents` is keyed by a unique indexed `sha256_hash` and tracks `storage_path` and `reference_count`. When Alice uploads `tax.pdf`, we write the blob once under a 2-level sharded path (`ab/cd/<sha256>`), insert `file_contents` with `reference_count = 1`, and create Alice's `user_files` row pointing to it. When Bob uploads the exact same bytes as `bob_copy.pdf`, `findBySha256Hash` hits, so we skip disk I/O completely, increment `reference_count` to `2`, and insert a separate `user_files` row for Bob—keeping his filename, folder, visibility, and quota independent.
+
+**Follow-up 1**: How do you prevent deleting Bob's file when Alice deletes hers?
+**Trigger**: *"reference-counted garbage collection"*
+**Spoken Answer**:
+In `FileService.deleteFile`, we first delete Alice's logical `user_files` row and call `userFileRepository.flush()` immediately, because `user_files.content_id` has an `ON DELETE RESTRICT` foreign key to `file_contents`. After refunding Alice's `used_storage_bytes`, we decrement `reference_count`. Only when `reference_count == 0` do we delete the `file_contents` row and unlink the physical blob in `LocalStorageServiceImpl.delete`; when it drops from `2` to `1`, Bob's physical file stays untouched.
+
+**Follow-up 2**: What happens if Alice and Bob upload the exact same brand-new file at the exact same millisecond?
+**Trigger**: *"eliminating duplicate disk writes on identical uploads"*
+**Spoken Answer**:
+In the current single-transaction code, both threads could see `findBySha256Hash` return empty and race to `INSERT` into `file_contents`. The unique index `idx_file_contents_hash` on `sha256_hash` prevents two rows from being committed, so the second transaction fails with a `DataIntegrityViolationException`. If we scale this for high concurrency, the clean fix is catching that unique-constraint conflict and retrying the `findBySha256Hash` lookup (or using PostgreSQL `INSERT ... ON CONFLICT DO UPDATE` / pessimistic locking) so the second upload turns into a clean deduplication hit.
+
+---
+
+### Q2 Why shard disk paths like `ab/cd/<sha256>` and why charge quota on deduplicated hits?
+- **Pillar**: B1
+- **Trigger**: *"sharded disk paths (`ab/cd/<hash>`)"* and *"enforcing quota accounting"*
+- **Evaluates**: Filesystem internals and multi-tenant product logic
+- **Study Link**: [C01 CAS Deduplication](../guide-backend/C01-cas-deduplication.md)
+
+**Interviewer Question**: Why create `ab/cd/` subdirectories instead of putting all files in `./storage/`, and shouldn't a deduplicated upload be free against the user's quota?
+
+**Spoken Answer**:
+Putting millions of files inside one `./storage/` directory degrades Linux filesystem directory-lookup performance and can hit inode/entry limits. Taking the first 4 hex characters of the SHA-256 hash (`ab/cd/<hash>`) distributes blobs evenly across $256 \times 256 = 65,536$ buckets. As for quota, we intentionally charge `users.used_storage_bytes` based on **logical** file size even on a CAS hit. Otherwise, an attacker could probe whether another user already uploaded a sensitive file by watching whether their own quota changed, and users could store unlimited logical files for free.
+
+---
+
+### Q3 How does Apache Tika inspect streams without breaking SHA-256 hashing?
+- **Pillar**: B2
+- **Trigger**: *"using `8 KB` `BufferedInputStream` `mark`/`reset` stream rewinding"*
+- **Evaluates**: Java I/O streams and memory-safe upload processing
+- **Study Link**: [C02 Tika MIME Validation](../guide-backend/C02-tika-mime-validation.md)
+
+**Interviewer Question**: Reading an `InputStream` consumes it. How do you detect the magic bytes with Apache Tika and still compute the SHA-256 hash and save the file to disk?
+
+**Spoken Answer**:
+In `MimeTypeDetector.detectMimeType`, we wrap the stream in a `BufferedInputStream` if `markSupported()` is false, call `stream.mark(8192)`, let Apache Tika read only the leading magic-byte header (up to 8 KB), and call `stream.reset()` inside a `finally` block. That rewinds the stream back to byte 0 without loading a 50 MB file into a `byte[]`. Then `FileService.uploadFile` opens fresh streams from `MultipartFile` for `HashUtils.calculateSha256` and `LocalStorageServiceImpl.store`. We also initialize `new Tika()` once as a Spring `@Component` singleton so config loading only happens at startup.
+
+**Follow-up 1**: Does your upload endpoint currently reject a file if the declared MIME type doesn't match Tika's detected MIME type?
+**Trigger**: *"capturing true `actual_mime_type` alongside client-declared headers"*
+**Spoken Answer**:
+Right now `FileService.uploadFile` records both `declared_mime_type` and `actual_mime_type` on `UserFile`, and `MimeTypeDetector` provides `isMimeTypeConsistent` (which strips parameters like `; charset=utf-8` and normalizes aliases like `image/jpg` vs `image/jpeg`). Calling `isMimeTypeConsistent` directly inside `uploadFile` to reject mismatches—or blocking dangerous active types like `text/html` and `image/svg+xml` on preview—is the exact guard we can turn on as strict policy.
+
+---
+
+### Q4 Why place `RateLimitFilter` after `JwtAuthenticationFilter`?
+- **Pillar**: B3
+- **Trigger**: *"placed after `JwtAuthenticationFilter` in the Spring Security chain"*
+- **Evaluates**: Servlet filter ordering and rate-limiting architecture
+- **Study Link**: [C03 Bucket4j Rate Limiting](../guide-backend/C03-bucket4j-rate-limiting.md)
+
+**Interviewer Question**: Usually rate limiting goes as early as possible. Why did you register `RateLimitFilter` *after* `JwtAuthenticationFilter` in `SecurityConfig`?
+
+**Spoken Answer**:
+Because our `RateLimitFilter` keys authenticated users by `"user:" + auth.getName()` from `SecurityContextHolder`, and only falls back to `"ip:" + clientIp` for anonymous traffic. If `RateLimitFilter` ran *before* `JwtAuthenticationFilter`, `SecurityContextHolder` would still be empty, so every authenticated user behind the same office or college NAT IP would share one IP bucket and throttle each other. Placing it right after `JwtAuthenticationFilter` gives us per-user isolation while still rejecting bursts with `429` + `Retry-After` before requests ever reach `DispatcherServlet` or PostgreSQL.
+
+**Follow-up 1**: What broke when you tested Swagger UI with Bucket4j, and how does this scale across multiple servers?
+**Trigger**: *"while bypassing `/swagger-ui` and `/actuator` static assets"*
+**Spoken Answer**:
+When our bucket capacity was set to 2 tokens/sec, loading Swagger UI fired multiple parallel CSS/JS/OpenAPI requests and triggered `429` errors on docs assets. Adding `shouldNotFilter` in `RateLimitFilter` for `/swagger-ui`, `/v3/api-docs`, `/api-docs`, and `/actuator` fixed that. For multi-instance scaling, the current `ConcurrentHashMap<String, Bucket>` is node-local, so we would swap the Bucket4j proxy manager to Redis (Lettuce/Redisson) so all app instances share one distributed bucket state.
+
+---
+
+### Q5 How does stateless JWT RBAC work in `SecurityConfig`?
+- **Pillar**: B4
+- **Trigger**: *"stateless HMAC-signed JWT authentication (`SessionCreationPolicy.STATELESS`)"*
+- **Evaluates**: Spring Security internals and stateless vs stateful auth
+- **Study Link**: [C04 Stateless JWT & Share Access](../guide-backend/C04-stateless-jwt-rbac.md)
+
+**Interviewer Question**: Walk me through what happens on a request to `/api/v1/admin/stats` with a Bearer token, and why did you disable CSRF?
+
+**Spoken Answer**:
+First, we disable CSRF because browsers only attach cookies automatically—our API expects an explicit `Authorization: Bearer <jwt>` header, which isn't vulnerable to cross-site cookie auto-submission. Second, `SessionCreationPolicy.STATELESS` prevents Spring from creating `HttpSession` objects. On `/api/v1/admin/stats`, `JwtAuthenticationFilter` validates the HMAC signature via `JwtTokenProvider`, loads `UserDetails` via `CustomUserDetailsService`, and stores a `UsernamePasswordAuthenticationToken` with the user's authorities (`ROLE_USER` or `ROLE_ADMIN`) in `SecurityContextHolder`. Then Spring's authorization filter checks `.requestMatchers("/api/v1/admin/**").hasRole("ADMIN")` and returns `403` if the caller isn't an admin.
+
+---
+
+### Q6 How do `READ`, `DOWNLOAD`, and `PUBLIC` share permissions interact?
+- **Pillar**: B4
+- **Trigger**: *"distinguishing owner, `PUBLIC`, `READ`, and `DOWNLOAD` permissions"*
+- **Evaluates**: Authorization logic and horizontal privilege escalation prevention
+- **Study Link**: [C04 Stateless JWT & Share Access](../guide-backend/C04-stateless-jwt-rbac.md)
+
+**Interviewer Question**: If Alice shares a file with Bob with `READ` permission, what can Bob do vs. not do, and how do you prevent IDOR attacks?
+
+**Spoken Answer**:
+In `ShareService.downloadSharedFile`, we check access in three tiers: first, if the caller is the owner (`userFile.getUser().getId().equals(requester.getId())`) or the file's visibility is `PUBLIC`, access is allowed. Otherwise, we query `fileShareRepository.findByFileIdAndSharedWithUserId(fileId, requester.getId())`. If no row exists, we return `403 Forbidden`—which prevents IDOR by never trusting a raw `fileId` without checking ownership or an explicit share grant. If a share exists with `SharePermission.READ`, `downloadSharedFile` explicitly throws `403` (*"You only have READ permission; DOWNLOAD is not allowed"*); Bob can see the metadata in `/shared-with-me`, while downloading bytes requires `SharePermission.DOWNLOAD`.
+
+---
+
+### Q7 How do dynamic search and async audit logging work?
+- **Pillar**: B5
+- **Trigger**: *"dynamic multi-filter search via JPA `Specification`" and "`audit_logs` data layer"*
+- **Evaluates**: SQL injection safety, JPA Criteria API, and async execution awareness
+- **Study Link**: [C05 Dynamic Search & Async Audit](../guide-backend/C05-async-audit-and-search.md)
+
+**Interviewer Question**: How does `FileService.searchFiles` support 8 optional filters safely, and how does `AuditService` avoid slowing down file uploads?
+
+**Spoken Answer**:
+Instead of concatenating raw SQL strings, `UserFileSpecification.withFilters` uses JPA `CriteriaBuilder` to build parameterized `Predicate` objects only for non-null filter fields (always scoping by `user_id` first) and passes them with `Pageable` to `JpaSpecificationExecutor.findAll(spec, pageable)`. That prevents SQL injection and keeps pagination at the DB level. For auditing, `AuditLog` stores `user_id` (`ON DELETE SET NULL`), `file_id` (without a hard FK so audit history survives file deletion), `action`, and `ip_address`, and `AuditService.logEvent` is annotated with `@Async` and catches exceptions locally so an audit failure never breaks a user request. *(Note: I also verified in the current codebase that `@EnableAsync` on `FilevaultApplication` and injecting `AuditService` into `FileService`/`AuthService` still need to be wired before events execute asynchronously at runtime.)*
+
+---
+
+## Source Evidence Index
+
+| Topic | Verified Relative Path & Symbol | Maps To |
+| :--- | :--- | :--- |
+| CAS Schema & Indexes | `filevault/src/main/resources/db/migration/V1__initial_schema.sql` (`file_contents`, `user_files`, `file_shares`, `audit_logs`) | B1, B4, B5 / Q1, Q7 / C01, C05 |
+| CAS Upload, Dedup & Safe Delete | `filevault/src/main/java/com/filevault/modules/file/service/FileService.java` (`uploadFile`, `deleteFile`, `searchFiles`) | B1, B2, B5 / Q1–Q3, Q7 / C01, C02, C05 |
+| Sharded Local Disk Storage | `filevault/src/main/java/com/filevault/modules/file/service/LocalStorageServiceImpl.java` (`store`, `loadAsResource`, `delete`, `resolveSafePath`) | B1 / Q1, Q2 / C01 |
+| Magic-Byte Inspection | `filevault/src/main/java/com/filevault/common/util/MimeTypeDetector.java` (`detectMimeType`, `isMimeTypeConsistent`) | B2 / Q3 / C02 |
+| Token-Bucket Rate Limiting | `filevault/src/main/java/com/filevault/ratelimit/RateLimitFilter.java`, `RateLimitService.java` | B3 / Q4 / C03 |
+| Stateless JWT & Security Chain | `filevault/src/main/java/com/filevault/config/SecurityConfig.java`, `JwtAuthenticationFilter.java` | B4 / Q5 / C04 |
+| Granular Share & Public Access | `filevault/src/main/java/com/filevault/modules/share/service/ShareService.java`, `ShareController.java` | B4 / Q6 / C04 |
+| Audit Trail Entity & Service | `filevault/src/main/java/com/filevault/modules/audit/service/AuditService.java`, `FilevaultApplication.java` | B5 / Q7 / C05 |

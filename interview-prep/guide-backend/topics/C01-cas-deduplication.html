@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>C01: CAS Deduplication &amp; Reference-Counted Deletion</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f1f5f9; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444; --border:#334155; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; padding:24px; }
+  .wrap { max-width:980px; margin:0 auto; }
+  nav a { color:var(--accent); text-decoration:none; margin-right:16px; font-size:14px; }
+  h1 { margin:12px 0 4px; font-size:24px; }
+  .sub { color:var(--muted); margin:0 0 20px; font-size:14px; }
+  .controls { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:16px; }
+  button { background:#1d4ed8; color:#fff; border:none; padding:9px 14px; border-radius:8px; cursor:pointer; font-weight:600; font-size:13px; }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  button.warn { background:#b45309; }
+  button.sec { background:#334155; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:14px; margin-bottom:16px; }
+  .box { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
+  .box h3 { margin:0 0 10px; font-size:14px; text-transform:uppercase; letter-spacing:.04em; color:var(--accent); }
+  .row { background:#0f172a; border:1px solid var(--border); border-radius:8px; padding:10px; margin-bottom:8px; font-size:13px; }
+  .row.gone { opacity:.35; text-decoration:line-through; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:700; }
+  .pill.ok { background:rgba(34,197,94,.2); color:var(--ok); }
+  .pill.warn { background:rgba(245,158,11,.2); color:var(--warn); }
+  .pill.bad { background:rgba(239,68,68,.2); color:var(--bad); }
+  .feedback { background:#0b1220; border-left:4px solid var(--accent); padding:12px 14px; border-radius:6px; margin-bottom:16px; font-size:14px; }
+  code { background:#0f172a; padding:2px 6px; border-radius:4px; font-size:12px; color:#bae6fd; }
+  .rule { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; font-size:13px; }
+  @media print { body { background:#fff; color:#000; } .box,.rule { border-color:#ccc; background:#fff; } button { display:none; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a href="../C01-cas-deduplication.md">&larr; Back to C01 Lesson</a>
+    <a href="../../filevault/guide.md">Study Guide</a>
+    <a href="../../filevault/interview-qa.md">Interview Q&amp;A</a>
+  </nav>
+  <h1>C01 Interactive: CAS Deduplication &amp; Reference Counting</h1>
+  <p class="sub">Goal: Observe why deleting Alice's file keeps Bob's physical blob alive, and why physical deletion only runs when <code>reference_count == 0</code>.</p>
+
+  <div class="controls">
+    <button id="btnAliceUp" onclick="aliceUpload()">1. Alice uploads tax.pdf (10 MB)</button>
+    <button id="btnBobUp" onclick="bobUpload()">2. Bob uploads bob_copy.pdf (same SHA-256)</button>
+    <button id="btnAliceDel" class="warn" onclick="aliceDelete()">Alice deletes tax.pdf</button>
+    <button id="btnBobDel" class="warn" onclick="bobDelete()">Bob deletes bob_copy.pdf</button>
+    <button class="sec" onclick="resetSim()">Reset</button>
+  </div>
+
+  <div class="feedback" id="feedback">Start by clicking <strong>1. Alice uploads tax.pdf</strong> to see how logical rows and physical CAS blobs separate.</div>
+
+  <div class="grid">
+    <div class="box">
+      <h3>Logical Table: user_files</h3>
+      <div id="logicalRows"></div>
+    </div>
+    <div class="box">
+      <h3>Physical Table: file_contents</h3>
+      <div id="physicalRows"></div>
+    </div>
+    <div class="box">
+      <h3>Disk: ./storage/a9/4a/a94a8f...</h3>
+      <div id="diskState"></div>
+    </div>
+  </div>
+
+  <div class="rule">
+    <strong>Transferable Decision Rule (SDE-1 Interview):</strong>
+    On upload, check <code>findBySha256Hash(hash)</code>: hit increments <code>reference_count</code> and skips disk I/O (while still charging logical user quota). On delete, always <code>delete(user_files)</code> + <code>flush()</code> first (for <code>ON DELETE RESTRICT</code>), then decrement <code>reference_count</code>; unlink disk bytes <strong>only when</strong> <code>reference_count == 0</code>.
+  </div>
+</div>
+
+<script>
+const state = { alice:false, bob:false, refCount:0, disk:false, aliceQuota:0, bobQuota:0 };
+
+function render(msg) {
+  if (msg) document.getElementById('feedback').innerHTML = msg;
+  document.getElementById('btnAliceUp').disabled = state.alice;
+  document.getElementById('btnBobUp').disabled = state.bob;
+  document.getElementById('btnAliceDel').disabled = !state.alice;
+  document.getElementById('btnBobDel').disabled = !state.bob;
+
+  let logical = '';
+  logical += `<div class="row ${state.alice?'':'gone'}"><strong>Alice</strong>: <code>tax.pdf</code> | 10 MB | Quota used: ${state.aliceQuota} MB</div>`;
+  logical += `<div class="row ${state.bob?'':'gone'}"><strong>Bob</strong>: <code>bob_copy.pdf</code> | 10 MB | Quota used: ${state.bobQuota} MB</div>`;
+  document.getElementById('logicalRows').innerHTML = logical;
+
+  document.getElementById('physicalRows').innerHTML = state.refCount > 0
+    ? `<div class="row">hash: <code>a94a8fe5...</code><br>reference_count: <span class="pill ${state.refCount>1?'ok':'warn'}">${state.refCount}</span></div>`
+    : `<div class="row gone">No row in <code>file_contents</code> (ref_count = 0)</div>`;
+
+  document.getElementById('diskState').innerHTML = state.disk
+    ? `<div class="row"><span class="pill ok">PRESENT ON DISK (10 MB total)</span><br>Saved 10 MB when ref_count=2!</div>`
+    : `<div class="row"><span class="pill bad">DELETED / EMPTY (0 MB)</span><br>Unlinked via <code>Files.deleteIfExists()</code></div>`;
+}
+
+function aliceUpload() {
+  const hit = state.refCount > 0;
+  state.alice = true; state.aliceQuota = 10; state.refCount++; state.disk = true;
+  render(hit
+    ? `<strong>CAS HIT!</strong> Hash <code>a94a8fe5...</code> already existed. Incremented <code>reference_count</code> to <strong>${state.refCount}</strong>, wrote <strong>0 bytes</strong> to disk, charged Alice 10 MB logical quota.`
+    : `<strong>CAS MISS!</strong> Stored physical blob at <code>a9/4a/a94a8fe5...</code>, inserted <code>file_contents</code> with <code>reference_count = 1</code>, and created Alice's <code>user_files</code> row.`);
+}
+
+function bobUpload() {
+  const hit = state.refCount > 0;
+  state.bob = true; state.bobQuota = 10; state.refCount++; state.disk = true;
+  render(hit
+    ? `<strong>CAS HIT!</strong> Identical SHA-256 detected! Skipped disk write completely, bumped <code>reference_count</code> to <strong>${state.refCount}</strong>, and gave Bob his own <code>user_files</code> row (<code>bob_copy.pdf</code>).`
+    : `<strong>CAS MISS!</strong> Stored physical blob at <code>a9/4a/a94a8fe5...</code>, inserted <code>file_contents</code> with <code>reference_count = 1</code>, and created Bob's <code>user_files</code> row.`);
+}
+
+function aliceDelete() {
+  state.alice = false; state.aliceQuota = 0; state.refCount--;
+  if (state.refCount === 0) {
+    state.disk = false;
+    render(`Deleted Alice's <code>user_files</code> row + <code>flush()</code>, refunded 10 MB quota. <code>reference_count</code> reached <strong>0</strong> &rarr; deleted <code>file_contents</code> row and unlinked disk blob!`);
+  } else {
+    render(`Deleted Alice's <code>user_files</code> row + <code>flush()</code>, refunded 10 MB quota. <code>reference_count</code> dropped to <strong>${state.refCount}</strong> (&gt; 0) &rarr; <strong>Bob's physical blob stays safe on disk!</strong>`);
+  }
+}
+
+function bobDelete() {
+  state.bob = false; state.bobQuota = 0; state.refCount--;
+  if (state.refCount === 0) {
+    state.disk = false;
+    render(`Deleted Bob's <code>user_files</code> row + <code>flush()</code>, refunded 10 MB quota. <code>reference_count</code> reached <strong>0</strong> &rarr; deleted <code>file_contents</code> row and unlinked disk blob!`);
+  } else {
+    render(`Deleted Bob's <code>user_files</code> row + <code>flush()</code>, refunded 10 MB quota. <code>reference_count</code> dropped to <strong>${state.refCount}</strong> (&gt; 0) &rarr; <strong>Alice's physical blob stays safe on disk!</strong>`);
+  }
+}
+
+function resetSim() {
+  state.alice = false; state.bob = false; state.refCount = 0; state.disk = false; state.aliceQuota = 0; state.bobQuota = 0;
+  render(`Reset complete. Try uploading as Alice, then Bob, and deleting in either order!`);
+}
+resetSim();
+</script>
+</body>
+</html>

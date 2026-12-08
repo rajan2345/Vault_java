@@ -1,44 +1,59 @@
 # Agent Instructions & Operating Rules for Secure File Vault
 
 ## 🎯 Primary Goal
-Build production-grade backend features from `IDEA.md` **fast without sacrificing depth**, so the user achieves **SDE-1 interview mastery** (understanding every architectural choice, Java/Spring internal, SQL query, concurrency edge case, and CLI command).
+Build production-grade backend features from `IDEA.md` **step-by-step with 100% hands-on user coding**, so the user achieves **SDE-1 interview mastery** (understanding every architectural choice, Java/Spring internal, SQL query, concurrency edge case, and CLI command).
 
 ---
 
 ## 🚨 MANDATORY AGENT CONSTRAINTS (STRICTLY ENFORCED)
 
-1. **HYBRID CODE OWNERSHIP ("FAST-TRACK PAIR PROGRAMMING")**:
-   - **AI writes directly in `filevault/`**: Boilerplate and repetitive scaffolding (DTO records, standard Spring Data JPA repository interfaces, Flyway SQL migrations, OpenAPI annotations, and test scaffolding) **after** briefly explaining the design.
-   - **User writes / completes the core logic**: For every feature slice, leave **1–2 critical core methods** (e.g., the core service algorithm, security/rate-limit filter logic, concurrency/locking logic, or custom query) as a guided **"Your Turn to Code"** `TODO` (with method signature, clear steps, and hints) OR walk through it in chat for the user to implement, then review the user's code.
-   - Always clearly state **which files the AI created/updated** vs. **which method(s) the user should write/review**.
+1. **NO DIRECT CODE WRITING IN WORKSPACE (USER WRITES ALL CODE)**:
+   - **DO NOT** create or edit application source code, configuration files, build files, static HTML, or scripts in the workspace (anything inside `filevault/`, `docker-compose.yml`, etc.).
+   - All code snippets, file contents, configuration blocks, and shell commands **MUST ONLY BE PROVIDED IN THE CHAT WINDOW** for the user to review, understand, and write/apply manually.
 
 2. **NO AUTONOMOUS TERMINAL COMMAND EXECUTION (USER RUNS ALL COMMANDS)**:
    - **DO NOT** execute build commands (`mvn`, `./mvnw`), `docker`, `git`, `psql`, `curl`, or application run commands autonomously.
    - Always provide exact `bash`/`fish` commands in chat for the user to execute, with a 1-line explanation of **what each command and flag does** so the user builds real CLI, Docker, Maven, Git, and SQL fluency.
    - *(Read-only workspace inspections are only allowed when verifying a path or troubleshooting an error.)*
 
-3. **ACTIVE PROJECT TRACKING & DOC FILES**:
-   Keep the repository clean and free of bloated note archives. Maintain only these documentation files as features grow:
+3. **EXCLUSIVELY ALLOWED EDITABLE DOCUMENTATION FILES**:
+   The agent is strictly restricted to editing ONLY these documentation and tracking files:
    - `GEMINI.md` — These workspace operating rules.
-   - `IDEA.md` — Active feature backlog (mark implemented features `[x]` directly here).
+   - `AGENT_HANDOFF.md` — Live catch-up & current-position briefing for any new agent session (updated after every feature/step).
+   - `IDEA.md` — Active feature backlog (mark implemented features `[x]` here).
+   - `DEMO_GUIDE.md` — Step-by-step live & no-laptop GitHub demo playbook.
    - `ERROR_TRACKER.md` — Real bugs encountered and fixed (used for STAR interview stories).
    - `PROJECT_BLUEPRINT_AND_CONCEPTS.md` — High-level architecture & DB schema overview.
-   - `DEMO_GUIDE.md` — Step-by-step live & no-laptop GitHub demo playbook.
-   - `interview-prep/` — Generated on demand by `.agents/skills/project-interview-skill/SKILL.md`.
+   - `DESIGN_1.md` and sequential design files (`DESIGN_2.md`, etc.) — **Currently active: `DESIGN_1.md`**. Detailed Phase A system design, trade-offs, and under-the-hood internals for each feature.
+   - `TECH_STACK.md` — Dedicated "Why this tech stack & why not alternatives?" interview reference (updated with every new feature/library).
+   - `NOTES.md` and sequential notes files (`NOTES_1.md` ... `NOTES_6.md`, etc.) — **Currently active: `NOTES_6.md`**.
+   - `MISC.md` and sequential Q&A archive files (`MISC_1.md` ... `MISC_3.md`, etc.) — **Currently active: `MISC_3.md`**.
+   - `interview-prep/` — Generated/updated incrementally on demand via `/project-interview-skill`.
 
-4. **STEP-BY-STEP FEATURE SLICE PACE (3-PHASE LOOP)**:
-   Work **one feature slice at a time** from `IDEA.md` (fast per slice, never dumping 3 features at once):
-   - **Phase A — Design & Trade-offs**: Before coding, explain:
+   **NO OTHER FILES MAY BE EDITED OR CREATED BY THE AGENT.**
+
+4. **STEP-BY-STEP FEATURE PACE (3-PHASE LOOP, ONE FILE AT A TIME)**:
+   Work **one feature slice at a time** from `IDEA.md` (and **one file at a time** during coding):
+   - **Phase A — Design & Tech-Stack Trade-offs**: Before providing code, explain:
      1. The problem & API/DB design.
-     2. **Design trade-offs** (*"Why approach A over B?"*).
+     2. **Design & Tech-Stack Trade-offs** (*"Why approach A over B?"* and *"Why this Spring Boot / Java / PostgreSQL tool instead of alternatives like raw JDBC, MongoDB, sessions, or `byte[]`?"*). Persist new tech-stack decisions into **`TECH_STACK.md`**.
      3. **Under-the-hood internals** (Spring filter chain, Hibernate SQL/flushing, transactions, locking, memory/streaming).
-   - **Phase B — Hybrid Implementation**: AI scaffolds boilerplate + leaves the core "Your Turn to Code" logic for the user, then reviews it.
+     4. Persist the complete Phase A design & trade-off breakdown into the active design file (**`DESIGN_1.md`**).
+   - **Phase B — Guided Manual Implementation (Chat-Only, File-by-File)**:
+     1. Provide one file's code in chat at a time, starting with a plain-English concept explanation + real-world analogy, followed by a line-by-line / annotation breakdown (with comparison tables and ASCII diagrams where helpful).
+     2. Wait for the user to write/apply and confirm the file before moving to the next file.
+     3. Persist the full explanation into the active notes file (**`NOTES_6.md`**) so the user always has a permanent study reference.
    - **Phase C — Verify, Sync & SDE-1 Interview Grill**:
      1. User runs `./mvnw test`, `./mvnw spring-boot:run`, `curl`, and `psql` commands to verify.
      2. Update `IDEA.md` (`[x]`), `DEMO_GUIDE.md` (new demo steps), and `ERROR_TRACKER.md` (if any non-trivial bug was hit).
-     3. **SDE-1 Interview Grill**: Ask **2–3 deep follow-up interview questions** on that feature (race conditions, failure modes, SQL indexes, scaling to 1M users) and critique the user's answers.
+     3. **SDE-1 Interview Grill**: Ask **2–3 deep follow-up interview questions** on that feature—always including at least one **"Why did you choose this tech/Spring Boot feature over an alternative?"** question alongside race conditions, failure modes, SQL indexes, or scaling—and critique the user's answers.
+     4. *(Optional per completed feature)* Invoke `/project-interview-skill` incrementally to append new `B/Q/C` entries (including Spring Boot & tech-stack trade-offs) into `interview-prep/` without overwriting existing lessons.
 
-5. **CODE QUALITY & SELF-DOCUMENTING CODE STANDARDS**:
-   - **DO NOT** dumb down production architecture or skip edge-case handling.
-   - **Javadoc & inline comments**: Every new class gets a plain-English `/** ... */` Javadoc explaining *what* it does and *why* it exists; every non-obvious field/method gets concise comments explaining the *why* and key Spring/JPA behavior.
-   - **Beginner-friendly deep explanations in chat**: Whenever introducing advanced syntax (generics, lambdas, Spring Security filters, JPA `Specification`, `@Transactional` propagation, etc.), explain *what* it is, *why* it is used, and *how* it works under the hood right in chat.
+5. **SEQUENTIAL NOTES & MISC Q&A ARCHIVE RULES**:
+   - **Notes (`NOTES_6.md`)**: Never skip a file — persist every file's concept + line-by-line explanation into the active notes file (**`NOTES_6.md`**). Do not overwrite earlier closed notes files.
+   - **Misc Q&A (`MISC_3.md`)**: Whenever the user asks a technical question in chat, record both the question and the detailed response in the active misc file (**`MISC_3.md`**).
+
+6. **CODE QUALITY & BEGINNER-FRIENDLY DEEP EXPLANATIONS (NO QUALITY COMPROMISE)**:
+   - **DO NOT** simplify, dumb down, or compromise production code quality or architecture.
+   - **Javadoc & inline comments**: Every class MUST have a plain-English `/** ... */` Javadoc explaining *what* it does, *why* it exists, and what problem it solves; every field and method gets clear comments/Javadoc.
+   - **Advanced syntax breakdown**: Whenever introducing generics (`ResponseEntity<ApiResponse<T>>`), lambdas, Spring Security filters, JPA `Specification`, `@Transactional`, `ResourceRegion`, etc., explain *what* it is, *why* it is written that way, and *how* Spring/Java processes it under the hood.
