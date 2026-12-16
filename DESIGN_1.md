@@ -76,3 +76,49 @@ Right now in [ShareService.java](file:///home/rzn/Projects/filevault_java/fileva
    - `Cache-Control: no-store`: Prevents confidential previews from being saved in the browser's local disk cache after closing the tab.
 3. **Honest Security Reality Check**:
    - "No-Download" on the web is a **UX & policy control** (it stops casual Save-As downloads and disables download buttons), **not unbreakable DRM**—a user can always screenshot or inspect DevTools. Ultra-sensitive enterprise docs use server-side page rasterization + dynamic watermarks (`IDEA #23`).
+
+---
+
+## Feature #2: Expiring Share Links + Live `@EnableAsync` Audit Trail (`IDEA #12`)
+
+### 1. The Problem & Real-World Analogy
+Today, two real gaps exist in the codebase:
+1. **Forever Shares**: Once Alice shares a file with Bob, Bob keeps access *forever* until Alice remembers to manually revoke it.
+2. **Dormant Async Audit Trail**: `AuditService.logEvent(...)` is annotated `@Async`, **but** `FilevaultApplication` lacks `@EnableAsync` and `AuditService` is not yet injected into `ShareService` or `FileService`!
+
+**Real-World Analogy (Visitor Badge With Expiration Date + Security Sign-In Book)**:
+- Adding `expires_at` gives every share grant a **visitor badge expiration timestamp**—at `expires_at`, the door automatically stops opening (`410 Gone`) even if Alice forgets to ask for the badge back.
+- Adding `@EnableAsync` + calling `AuditService.logEvent(...)` switches on the **lobby CCTV/sign-in desk** so every upload, share, preview, download, and delete is recorded on a **background worker thread** without slowing down the user's API response!
+
+### 2. Database & API Design
+- **New Flyway Migration**: `V2__add_share_expiry.sql` (never edit `V1__initial_schema.sql` once applied!):
+  - `ALTER TABLE file_shares ADD COLUMN expires_at TIMESTAMP WITH TIME ZONE NULL;`
+  - `CREATE INDEX idx_file_shares_expires_at ON file_shares(expires_at) WHERE expires_at IS NOT NULL;` *(partial index — keeps index tiny!)*
+- **DTO & Entity**:
+  - `FileShare.expiresAt` (`Instant`) + `isExpired()` helper (`expiresAt != null && Instant.now().isAfter(expiresAt)`).
+  - `ShareRequest.expiresAt` (optional `@Future`).
+  - `ShareSummary` exposes `expiresAt`.
+- **Enforcement**:
+  - Both `ShareService.downloadSharedFile` and `ShareService.previewSharedFile` reject expired shares with **HTTP `410 Gone`**.
+  - `ShareService.listSharedWithMe` filters out expired shares cleanly so recipients don't see dead links.
+- **Audit Wiring & Admin Endpoint**:
+  - `FilevaultApplication`: add `@EnableAsync`.
+  - `ShareService`: log `FILE_SHARE`, `FILE_SHARE_REVOKE`, `FILE_PREVIEW`, `FILE_DOWNLOAD`.
+  - `FileService`: log `FILE_UPLOAD`, `FILE_DELETE`.
+  - `AdminController`: add `GET /api/v1/admin/audit-logs` (paginated, newest first).
+
+### 3. Design & Tech-Stack Trade-Offs ("Why This Over That?")
+| Decision | Chosen Approach | Rejected Alternative | Why (SDE-1 Interview Answer) |
+| :--- | :--- | :--- | :--- |
+| **Schema Change** | New **`V2__add_share_expiry.sql`** | Editing `V1__initial_schema.sql` | Flyway checksums `V1` in `flyway_schema_history`; editing an already-applied migration crashes app startup and breaks production rollouts! |
+| **Expiry Check Strategy** | **Lazy read-time check** (`expiresAt != null && now.isAfter(expiresAt)`) + **partial index** | Relying *only* on a cron job every hour | Cron jobs leave an expiration gap (a share expired at 10:01 stays accessible until 11:00!). Checking at read time guarantees **exact-second enforcement**. |
+| **HTTP Status for Expired Share** | **`410 Gone`** | `404 Not Found` or `500` | Per RFC 9110, `410 Gone` tells clients *"this access grant existed previously and has expired"*—clearer for frontends & debugging. |
+| **Audit Threading** | Spring **`@EnableAsync` + `@Async`** | Synchronous DB `INSERT` inside request | Audit logging is non-critical side-effect I/O; offloading it to a background thread pool keeps user API latency low and isolates audit DB failures. |
+
+### 4. Under-the-Hood Internals
+1. **Why `@Async` Does NOTHING Without `@EnableAsync`**:
+   - `@Async` relies on **Spring AOP Proxies**. When `@EnableAsync` is present, Spring wraps `AuditService` in a dynamic proxy that intercepts `logEvent(...)` and submits it as a `Runnable` to a `TaskExecutor` thread pool (`SimpleAsyncTaskExecutor` / `ThreadPoolTaskExecutor`). Without `@EnableAsync`, the proxy is never created and `logEvent(...)` executes **synchronously** on the Tomcat HTTP thread!
+2. **Classic Spring Self-Invocation Trap (`this.logEvent(...)`)**:
+   - Notice in `AuditService.java` line 80–82, the 3-arg overload calls `logEvent(userId, action, null, details, null)` directly (`this.logEvent(...)`). Because both are annotated `@Async`, callers from *outside* `AuditService` (`ShareService`, `FileService`) hit the proxy properly and run asynchronously!
+3. **Why Partial Index (`WHERE expires_at IS NOT NULL`)**:
+   - In PostgreSQL, if 80% of shares never expire (`NULL`), a partial index only indexes the 20% of rows that *do* have an expiration timestamp—saving disk space and making future expiry-cleanup jobs lightning fast!

@@ -59,6 +59,11 @@ cd filevault
 Open Swagger UI in your browser:
 - `http://localhost:8080/swagger-ui/index.html`
 
+> **How to Run ANY Demo Below in Swagger UI (Instead of `curl`)**:
+> 1. Expand **`POST /api/v1/auth/login`** $\rightarrow$ **Try it out** $\rightarrow$ `{"username":"alice","password":"Password123!"}` $\rightarrow$ **Execute** $\rightarrow$ copy `data.accessToken`.
+> 2. Click the green **`Authorize`** lock button at top-right $\rightarrow$ paste the raw JWT (**without** `"Bearer "`) $\rightarrow$ **Authorize** $\rightarrow$ **Close**.
+> 3. Expand any endpoint below, click **Try it out**, paste parameters/JSON, and click **Execute**! *(To switch to Bob or Admin, re-run `/login`, click **Authorize** $\rightarrow$ **Logout**, and paste the new token.)*
+
 > **What to say**: *"Spring Boot starts on port 8080, Flyway applies all versioned SQL migrations cleanly on PostgreSQL 16, and OpenAPI 3 docs are auto-generated."*
 
 ---
@@ -80,12 +85,12 @@ curl -s -X POST http://localhost:8080/api/v1/auth/register \
 # 3. Login as Alice & save token
 ALICE_TOKEN=$(curl -s -X POST http://localhost:8080/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"usernameOrEmail":"alice","password":"Password123!"}' | jq -r '.data.accessToken')
+  -d '{"username":"alice","password":"Password123!"}' | jq -r '.data.accessToken')
 
 # 4. Login as Bob & save token
 BOB_TOKEN=$(curl -s -X POST http://localhost:8080/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"usernameOrEmail":"bob","password":"Password123!"}' | jq -r '.data.accessToken')
+  -d '{"username":"bob","password":"Password123!"}' | jq -r '.data.accessToken')
 
 # 5. Verify authenticated profile endpoint
 curl -s http://localhost:8080/api/v1/auth/me \
@@ -215,4 +220,216 @@ docker exec -it $(docker ps -qf "ancestor=postgres:16-alpine") psql -U vault_use
 
 ## Part 3: Upcoming Features Demo Log (Grows With `IDEA.md`)
 
-*(Each time we implement a new feature from [IDEA.md](file:///home/rzn/Projects/filevault_java/IDEA.md), we will add its Demo section right below here!)*
+### Demo 9: View-Only Multi-Media Content Previewer (`IDEA #1`)
+**Goal**: Prove **both the Owner (`alice`) and a `READ`-only shared user (`bob`)** can preview **JPG, Video (MP4), Audio (MP3), PDF, and TXT** inline via `viewer.html` & `curl`—while **`.svg` / `.html` XSS previews return `403`**, **`Range` requests return `206 Partial Content`**, and **`download_count` stays `0`**!
+
+> 💡 *Commands below use **`fish` shell**. In `bash`, replace `set VAR (cmd)` with `VAR=$(cmd)`.*
+
+#### Step 1: Start Infrastructure & Spring Boot
+```fish
+# Terminal 1 (repo root): start PostgreSQL 16
+docker compose up -d
+
+# Terminal 2 (filevault/): start Spring Boot API
+cd filevault
+./mvnw spring-boot:run
+```
+
+#### Step 2: (Optional) Raise Alice's Quota for Larger Video/Audio Files
+*(Default quota is 10 MB; bump Alice to 100 MB so JPG + PDF + MP3 + MP4 all fit comfortably.)*
+```fish
+docker exec -it (docker ps -qf "ancestor=postgres:16-alpine") psql -U vault_user -d filevault_db \
+  -c "UPDATE users SET storage_quota_bytes = 104857600 WHERE username = 'alice';"
+```
+
+#### Step 3: Login Alice & Bob (Fresh Tokens)
+```fish
+# Register first only if your DB was reset; otherwise login directly
+set ALICE_TOKEN (curl -s -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"alice","password":"Password123!"}' | jq -r '.data.accessToken')
+
+set BOB_TOKEN (curl -s -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"bob","password":"Password123!"}' | jq -r '.data.accessToken')
+```
+
+#### Step 4: Upload All Media Formats as Alice (Replace Paths With Your Real Files!)
+```fish
+set JPG_ID (curl -s -X POST http://localhost:8080/api/v1/files/upload \
+  -H "Authorization: Bearer $ALICE_TOKEN" -F "file=@/path/to/sample.jpg" | jq -r '.data.file.id')
+
+set MP4_ID (curl -s -X POST http://localhost:8080/api/v1/files/upload \
+  -H "Authorization: Bearer $ALICE_TOKEN" -F "file=@/path/to/sample.mp4" | jq -r '.data.file.id')
+
+set MP3_ID (curl -s -X POST http://localhost:8080/api/v1/files/upload \
+  -H "Authorization: Bearer $ALICE_TOKEN" -F "file=@/path/to/sample.mp3" | jq -r '.data.file.id')
+
+set PDF_ID (curl -s -X POST http://localhost:8080/api/v1/files/upload \
+  -H "Authorization: Bearer $ALICE_TOKEN" -F "file=@/path/to/sample.pdf" | jq -r '.data.file.id')
+
+# Upload an SVG to test Stored-XSS preview blocking
+echo '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>' > /tmp/xss_test.svg
+set SVG_ID (curl -s -X POST http://localhost:8080/api/v1/files/upload \
+  -H "Authorization: Bearer $ALICE_TOKEN" -F "file=@/tmp/xss_test.svg" | jq -r '.data.file.id')
+
+# Print all captured IDs
+echo "JPG=$JPG_ID | MP4=$MP4_ID | MP3=$MP3_ID | PDF=$PDF_ID | SVG=$SVG_ID"
+```
+
+#### Step 5: Verify Owner Can Preview (Before Sharing With Anyone!)
+```fish
+# Owner JPG preview -> expect HTTP 200, Content-Disposition: inline, nosniff, no-store
+curl -s -I "http://localhost:8080/api/v1/shares/$JPG_ID/preview" \
+  -H "Authorization: Bearer $ALICE_TOKEN"
+
+# Owner MP4 byte-range preview -> expect HTTP 206 Partial Content + Content-Range
+curl -s -I "http://localhost:8080/api/v1/shares/$MP4_ID/preview" \
+  -H "Authorization: Bearer $ALICE_TOKEN" \
+  -H "Range: bytes=0-1023"
+
+# Owner SVG preview -> expect HTTP 403 Forbidden (XSS blocked!)
+curl -s "http://localhost:8080/api/v1/shares/$SVG_ID/preview" \
+  -H "Authorization: Bearer $ALICE_TOKEN" | jq
+```
+
+#### Step 6: Verify Bob Is Blocked BEFORE Sharing (`403 Forbidden`)
+```fish
+curl -s "http://localhost:8080/api/v1/shares/$JPG_ID/preview" \
+  -H "Authorization: Bearer $BOB_TOKEN" | jq
+```
+
+#### Step 7: Share All 4 Media Files With Bob as `READ` Only
+```fish
+for fid in $JPG_ID $MP4_ID $MP3_ID $PDF_ID
+  curl -s -X POST "http://localhost:8080/api/v1/shares/$fid" \
+    -H "Authorization: Bearer $ALICE_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"targetUsername":"bob","permission":"READ"}' | jq '.message'
+end
+```
+
+#### Step 8: Verify Bob CAN Preview (`200`/`206`) But CANNOT Download (`403`)
+```fish
+# Bob READ preview on PDF -> expect HTTP 200 OK + Content-Disposition: inline
+curl -s -I "http://localhost:8080/api/v1/shares/$PDF_ID/preview" \
+  -H "Authorization: Bearer $BOB_TOKEN" 
+
+# Bob READ preview on MP3 with Range -> expect HTTP 206 Partial Content
+curl -s -I "http://localhost:8080/api/v1/shares/$MP3_ID/preview" \
+  -H "Authorization: Bearer $BOB_TOKEN" \
+  -H "Range: bytes=0-1023"
+
+# Bob tries /download with READ only -> expect HTTP 403 Forbidden!
+curl -s "http://localhost:8080/api/v1/shares/$PDF_ID/download" \
+  -H "Authorization: Bearer $BOB_TOKEN" | jq
+```
+
+#### Step 9: Visual Test in Browser (`viewer.html`)
+1. Print tokens to copy:
+   - `echo $ALICE_TOKEN`
+   - `echo $BOB_TOKEN`
+2. Open **`http://localhost:8080/viewer.html`** in Chrome.
+3. Paste each UUID (`JPG_ID`, `MP4_ID`, `MP3_ID`, `PDF_ID`) with **Alice's JWT** (owner) and then **Bob's JWT** (`READ` share), clicking **Load Preview**.
+4. Confirm:
+   - **JPG** renders in `<img>` (not draggable)
+   - **MP4** plays in `<video>` with download button hidden
+   - **MP3** plays in `<audio>` with download button hidden
+   - **PDF** renders in `<iframe>` with `#toolbar=0`
+   - **SVG** prints red `HTTP 403` XSS block message!
+
+#### Step 10: Prove `download_count` Stayed `0` in PostgreSQL
+```fish
+docker exec -it (docker ps -qf "ancestor=postgres:16-alpine") psql -U vault_user -d filevault_db \
+  -c "SELECT filename, actual_mime_type, download_count FROM user_files WHERE id IN ('$JPG_ID', '$MP4_ID', '$MP3_ID', '$PDF_ID');"
+```
+> **Expected Output**: `download_count = 0` for every previewed file!
+
+---
+
+### Demo 10: Expiring Share Links (`410 Gone`) & Live `@EnableAsync` Audit Trail (`IDEA #12`)
+**Goal**: Prove Flyway `V2__add_share_expiry.sql` applied cleanly, time-limited shares work before expiry (`200 OK`) and automatically expire (`410 Gone`), and `@EnableAsync` `AuditService` logs events on a background thread viewable via `psql` or `GET /api/v1/admin/audit-logs`.
+
+#### Step 1: Login Alice & Bob and Grab a Safe Non-SVG File UUID (`fish`)
+```fish
+set ALICE_TOKEN (curl -s -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"alice","password":"Password123!"}' | jq -r '.data.accessToken')
+
+set BOB_TOKEN (curl -s -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"bob","password":"Password123!"}' | jq -r '.data.accessToken')
+
+# Sanity check: both lengths must be ~200+ (never 0 or 4!)
+echo "ALICE="(string length "$ALICE_TOKEN")" BOB="(string length "$BOB_TOKEN")
+
+# Pick a non-SVG file so XSS block doesn't mask expiry behavior
+set FILE_ID (curl -s "http://localhost:8080/api/v1/files" \
+  -H "Authorization: Bearer $ALICE_TOKEN" | jq -r '.data[] | select(.filename!="xss_test.svg") | .id' | head -n 1)
+echo "FILE_ID=$FILE_ID"
+```
+
+#### Step 2: Share With a 15-Second Expiry & Verify `200` $\rightarrow$ `410 Gone`
+```fish
+# Generate UTC ISO-8601 timestamp 15 seconds in the future
+set EXPIRES_AT (date -u -d "+15 seconds" +"%Y-%m-%dT%H:%M:%SZ")
+
+# Grant READ access expiring in 15s
+curl -s -X POST "http://localhost:8080/api/v1/shares/$FILE_ID" \
+  -H "Authorization: Bearer $ALICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"targetUsername\":\"bob\",\"permission\":\"READ\",\"expiresAt\":\"$EXPIRES_AT\"}" | jq
+
+# 1. Immediately preview as Bob -> expect 200 OK
+curl -s -o /dev/null -w "Before expiry HTTP: %{http_code}\n" \
+  "http://localhost:8080/api/v1/shares/$FILE_ID/preview" \
+  -H "Authorization: Bearer $BOB_TOKEN"
+
+# 2. Wait 16 seconds and retry -> expect 410 Gone!
+sleep 16
+curl -s "http://localhost:8080/api/v1/shares/$FILE_ID/preview" \
+  -H "Authorization: Bearer $BOB_TOKEN" | jq
+
+# 3. Confirm expired share is hidden from Bob's /shared-with-me list
+curl -s "http://localhost:8080/api/v1/shares/shared-with-me" \
+  -H "Authorization: Bearer $BOB_TOKEN" | jq
+```
+
+#### Step 3: Verify Past Expiry Validation (`400 Bad Request`)
+```fish
+curl -s -X POST "http://localhost:8080/api/v1/shares/$FILE_ID" \
+  -H "Authorization: Bearer $ALICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"targetUsername":"bob","permission":"READ","expiresAt":"2020-01-01T00:00:00Z"}' | jq
+```
+> **Expected Output**: `400 Bad Request` (`"Expiration timestamp must be in the future"`).
+
+#### Step 4: Verify Live Async Audit Logs (`psql` & Admin REST Endpoint)
+```fish
+# Option A: Query PostgreSQL directly
+docker exec -it (docker ps -qf "ancestor=postgres:16-alpine") psql -U vault_user -d filevault_db \
+  -c "SELECT action, file_id, details, timestamp FROM audit_logs ORDER BY timestamp DESC LIMIT 10;"
+
+# Option B: Call Admin REST endpoint (requires ROLE_ADMIN JWT in $ADMIN_TOKEN)
+curl -s "http://localhost:8080/api/v1/admin/audit-logs?page=0&size=10" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" | jq
+```
+
+#### Step 5: Swagger UI Walkthrough (`http://localhost:8080/swagger-ui/index.html`)
+1. **Login & Authorize as Alice**:
+   - Execute `POST /api/v1/auth/login` with Alice's credentials $\rightarrow$ copy `accessToken` $\rightarrow$ click **Authorize** and paste it.
+   - Execute `GET /api/v1/files` $\rightarrow$ copy a non-SVG file's `id`.
+2. **Test Past-Date Rejection (`400`) & Future Expiry (`201`)**:
+   - Expand **`POST /api/v1/shares/{fileId}`** $\rightarrow$ paste `fileId` and body:
+     ```json
+     { "targetUsername": "bob", "permission": "READ", "expiresAt": "2020-01-01T00:00:00Z" }
+     ```
+     $\rightarrow$ **Execute** $\rightarrow$ verify **`400 Bad Request`**.
+   - Now replace `expiresAt` with a UTC timestamp **1 minute in the future** (e.g., `2026-12-16T13:20:00Z`) $\rightarrow$ **Execute** $\rightarrow$ verify **`201 Created`**.
+3. **Switch to Bob (`Authorize` $\rightarrow$ `Logout` $\rightarrow$ paste Bob's JWT)**:
+   - Execute **`GET /api/v1/shares/{fileId}/preview`** *before* the 1-minute mark $\rightarrow$ verify **`200 OK`** (Swagger renders image/PDF/text inline!).
+   - Wait until after `expiresAt` $\rightarrow$ click **Execute** again $\rightarrow$ verify **`410 Gone`** (`"This share link has expired"`), and **`GET /api/v1/shares/shared-with-me`** omits the expired share.
+4. **Inspect Audit Logs as Admin**:
+   - Login as an `ROLE_ADMIN` user, click **Authorize**, and execute **`GET /api/v1/admin/audit-logs`** $\rightarrow$ verify `FILE_SHARE` and `FILE_PREVIEW` entries appear!
+
+> **What to say**: *"Flyway `V2` evolved `file_shares` with a partial index on `expires_at`, `@Future` rejects invalid timestamps at the boundary, expired grants return `410 Gone`, and `@EnableAsync` + `@Async` offload audit writes off Tomcat's HTTP thread."*

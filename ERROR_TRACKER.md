@@ -187,6 +187,26 @@ This document records technical issues, errors, environmental collisions, and bu
 - **Key Takeaway / Production Best Practice**:
   Always exempt static documentation assets (`/swagger-ui/**`, `/v3/api-docs/**`) and health probes (`/actuator/**`) from API rate limiters using `OncePerRequestFilter.shouldNotFilter(...)`.
 
+---
+
+### [ERR-007] Empty-Body `403 Forbidden` (`Content-Length: 0`) on Empty/Unset JWT & Spring Security's Default EntryPoint
+
+- **Date**: 2026-12-16
+- **Component**: `SecurityConfig.java`, `JwtAuthenticationFilter.java`, CLI Testing (`curl`)
+- **Symptom**:
+  - `curl` requests sent `Authorization: Bearer ` (with an empty `$ALICE_TOKEN` / `$BOB_TOKEN`, `len=0`) after an earlier login ran while Spring Boot was down (`HTTP 000`).
+  - Both `POST /api/v1/shares/` and `GET /api/v1/shares//preview` returned **`HTTP/1.1 403`** with **`Content-Length: 0`** (empty body, so `| jq` printed nothing!).
+- **Root Cause & Nuances (Great SDE-1 Interview Topic!)**:
+  1. **Shell Variable Trap**: `set TOKEN (curl ... | jq -r '.data.accessToken')` sets `TOKEN` to an **empty string** when `localhost:8080` is down (`000`), or to `"null"` (`len=4`) when login returns `400`/`401` JSON!
+  2. **Why `403 Forbidden` with `Content-Length: 0` instead of `401 Unauthorized` JSON?**
+     - In `JwtAuthenticationFilter`, when `jwt` is blank/missing, `SecurityContextHolder` stays empty and the request continues down the filter chain.
+     - In `SecurityConfig`, `.anyRequest().authenticated()` rejects the anonymous request. Because no custom `AuthenticationEntryPoint` is registered yet, Spring Security defaults to **`Http403ForbiddenEntryPoint`**, which writes **`403`** with an **empty body** (bypassing `@RestControllerAdvice` `GlobalExceptionHandler` since it happens in the filter chain!).
+- **Resolution**:
+  1. Always verify Spring Boot is running (`curl -i` on `/actuator/health` or `/login`) and check `string length "$ALICE_TOKEN"` (> 100 chars) before running downstream `curl` tests.
+  2. *(Production Improvement)*: Register a custom `AuthenticationEntryPoint` in `SecurityConfig` (`exceptionHandling(ex -> ex.authenticationEntryPoint(...))`) to return **HTTP `401 Unauthorized`** with a structured JSON `ErrorResponse` body whenever a token is missing/expired.
+- **Key Takeaway**:
+  Filter-chain security rejections bypass `@RestControllerAdvice`. Using `curl -i` (headers + body) instead of `-o /dev/null` or `| jq` immediately exposes silent `403`s with `Content-Length: 0`.
+
 
 
 

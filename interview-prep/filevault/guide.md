@@ -48,6 +48,7 @@ Secure File Vault is a multi-user file storage and sharing REST API built to sol
 | **C03** | [Bucket4j Token-Bucket Rate Limiting Filter](../guide-backend/C03-bucket4j-rate-limiting.md) \| [Interactive HTML: Filter Chain & Token Bucket](../guide-backend/topics/C03-bucket4j-rate-limiting.html) | None | Filter order (`JwtAuthenticationFilter` before `RateLimitFilter`), `user:` vs `ip:` keying, `shouldNotFilter`, `429` + `Retry-After`, in-memory `ConcurrentHashMap` limit | **B3, Q4** |
 | **C04** | [Stateless JWT Auth, RBAC & Share Access Control](../guide-backend/C04-stateless-jwt-rbac.md) \| [Interactive HTML: Security & Share Gate](../guide-backend/topics/C04-stateless-jwt-rbac.html) | C03 | `SessionCreationPolicy.STATELESS`, `OncePerRequestFilter`, `ROLE_ADMIN` matcher, `READ` vs `DOWNLOAD` vs `PUBLIC` checks | **B4, Q5, Q6** |
 | **C05** | [Dynamic Search (`Specification`), Flyway & Async Audit Trail](../guide-backend/C05-async-audit-and-search.md) | C01, C04 | Flyway vs Hibernate DDL, `CriteriaBuilder` dynamic `WHERE` predicates, `@Async` audit architecture & current `@EnableAsync` wiring gap | **B5, Q7** |
+| **C06** | [View-Only Multi-Media Content Previewer](../guide-backend/C06-inline-media-previewer.md) | C04 | `Content-Disposition: inline`, `ResourceRegion` HTTP `206`, SVG/HTML XSS blocklist, `nosniff`, `no-store`, `fetch()` + `Blob` URL viewer | **B6, Q8–Q11** |
 
 ---
 
@@ -70,13 +71,14 @@ Secure File Vault is a multi-user file storage and sharing REST API built to sol
 | **B3** | Per-Identity Token-Bucket Rate Limiting | [C03](../guide-backend/C03-bucket4j-rate-limiting.md) | [Q4](./interview-qa.md#q4-why-place-ratelimitfilter-after-jwtauthenticationfilter) |
 | **B4** | Stateless JWT Security & Granular File Sharing | [C04](../guide-backend/C04-stateless-jwt-rbac.md) | [Q5, Q6](./interview-qa.md#q5-how-does-stateless-jwt-rbac-work-in-securityconfig) |
 | **B5** | Dynamic Criteria Search & Async Audit Architecture | [C05](../guide-backend/C05-async-audit-and-search.md) | [Q7](./interview-qa.md#q7-how-do-dynamic-search-and-async-audit-logging-work) |
+| **B6** | View-Only Multi-Media Content Previewer | [C06](../guide-backend/C06-inline-media-previewer.md) | [Q8–Q11](./interview-qa.md#q8-why-resourceregion-and-http-206-partial-content-instead-of-byte-or-base64-json) |
 
 ---
 
 ## 5. Future Roadmap (Not Yet Implemented — Keep Separate!)
 
 All items in [IDEA.md](file:///home/rzn/Projects/filevault_java/IDEA.md) (Tiers 1–6) are **planned enhancements**, **not** current capabilities:
-- **Near-Term**: Read-only Media Content Previewer (`IDEA #1`, `Content-Disposition: inline` + `206 Partial Content`), 1M-request load testing (`IDEA #2`).
+- **Near-Term**: 1M-request load testing (`IDEA #2`), Expiring share links + `@EnableAsync` audit wiring (`IDEA #12`), Automated tests & CI/CD (`IDEA #20`). *(Note: `IDEA #1` Content Previewer is now implemented — see [C06](../guide-backend/C06-inline-media-previewer.md).)*
 - **Cloud & SaaS**: S3/MinIO + Presigned URLs (`IDEA #3`), Redis distributed rate limiting (`IDEA #17`), Embeddable Storage BaaS Plugin (`IDEA #21`).
 - **Novel Differentiators**: AI/RAG PII Pseudonymization (`IDEA #22`), Zero-Retention KYC Dropzone (`IDEA #23`), Digital Notary & Hash-Chained Audit Ledger (`IDEA #24`).
 

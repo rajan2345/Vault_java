@@ -29,6 +29,9 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.core.io.support.ResourceRegion;
+import org.springframework.http.HttpRange;
+import org.springframework.web.bind.annotation.RequestHeader;
 
 import java.util.List;
 import java.util.UUID;
@@ -50,6 +53,12 @@ import java.util.UUID;
 @RequiredArgsConstructor
 @Tag(name = "File Sharing", description = "Endpoints for sharing files with users, managing visibility, and public downloads")
 public class ShareController {
+
+    /**
+     * Maximum byte slice (1 MB) served per HTTP 206 Partial Content response when
+     * streaming audio/video previews with Range headers.
+     */
+    private static final long PREVIEW_CHUNK_SIZE_BYTES = 1024L * 1024L;
 
     /**
      * Service orchestrating share grants, revocations, visibility, and
@@ -151,6 +160,31 @@ public class ShareController {
     }
 
     /**
+     * Streams a file inline for view-only preview (supporting images, GIFs, PDFs,
+     * text, audio, and video) without incrementing {@code downloadCount}.
+     *
+     * <p>
+     * Supports HTTP {@code Range} requests ({@code 206 Partial Content}) via
+     * {@link ResourceRegion} for smooth audio/video seeking.
+     *
+     * @param fileId         UUID of the file to preview
+     * @param requestHeaders incoming HTTP headers (used to inspect optional
+     *                       {@code Range})
+     * @param authentication active Spring Security principal
+     * @return HTTP {@code 200 OK} ({@link Resource}) or {@code 206 Partial Content}
+     *         ({@link ResourceRegion})
+     */
+    @GetMapping("/{fileId}/preview")
+    @Operation(summary = "Preview a file inline (view-only)", description = "Streams safe media inline for the owner, PUBLIC files, or READ/DOWNLOAD shares. Support Range seeking for audio/video.", security = @SecurityRequirement(name = "BearerAuth"))
+    public ResponseEntity<?> previewSharedFile(
+            @PathVariable UUID fileId,
+            @RequestHeader HttpHeaders requestHeaders,
+            Authentication authentication) {
+        FileDownload preview = shareService.previewSharedFile(authentication.getName(), fileId);
+        return buildPreviewResponse(preview, requestHeaders);
+    }
+
+    /**
      * Streams a shared file for download after verifying owner, public, or
      * {@code DOWNLOAD} share permission.
      *
@@ -202,4 +236,50 @@ public class ShareController {
                 .contentLength(download.metadata().getFileSizeBytes())
                 .body(download.resource());
     }
+
+    /**
+     * Constructs a hardened inline preview response with anti-sniffing and no-store
+     * headers, upgrading {@code audio/*} and {@code video/*} Range requests to
+     * HTTP {@code 206 Partial Content}.
+     *
+     * @param preview        verified metadata and streamable {@link Resource}
+     * @param requestHeaders incoming HTTP headers containing optional {@code Range}
+     * @return configured inline {@link ResponseEntity}
+     */
+    private ResponseEntity<?> buildPreviewResponse(FileDownload preview, HttpHeaders requestHeaders) {
+        String actualMime = preview.metadata().getActualMimeType();
+        MediaType mediaType = MediaType.parseMediaType(actualMime);
+        long contentLength = preview.metadata().getFileSizeBytes();
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentDisposition(ContentDisposition.inline()
+                .filename(preview.metadata().getFilename())
+                .build());
+        headers.set("X-Content-Type-Options", "nosniff");
+        headers.setCacheControl("no-store");
+        headers.set("Accept-Ranges", "bytes");
+
+        boolean isStreamableMedia = actualMime.startsWith("video/") || actualMime.startsWith("audio/");
+        List<HttpRange> ranges = requestHeaders.getRange();
+
+        if (isStreamableMedia && !ranges.isEmpty()) {
+            HttpRange range = ranges.get(0);
+            long start = range.getRangeStart(contentLength);
+            long end = range.getRangeEnd(contentLength);
+            long rangeLength = Math.min(PREVIEW_CHUNK_SIZE_BYTES, end - start + 1);
+            ResourceRegion region = new ResourceRegion(preview.resource(), start, rangeLength);
+
+            return ResponseEntity.status(HttpStatus.PARTIAL_CONTENT)
+                    .headers(headers)
+                    .contentType(mediaType)
+                    .body(region);
+        }
+
+        return ResponseEntity.ok()
+                .headers(headers)
+                .contentType(mediaType)
+                .contentLength(contentLength)
+                .body(preview.resource());
+    }
+
 }

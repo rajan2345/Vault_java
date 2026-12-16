@@ -20,10 +20,13 @@ import org.springframework.core.io.Resource;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import com.filevault.modules.audit.service.AuditService;
 
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * Business service managing file sharing, permission grants, visibility
@@ -34,6 +37,20 @@ import java.util.UUID;
 @Service
 @RequiredArgsConstructor
 public class ShareService {
+
+    /**
+     * Active/executable MIME types blocked from inline browser previews to prevent
+     * Stored XSS and drive-by execution attacks.
+     */
+    private static final Set<String> BLOCKED_PREVIEW_MIME_TYPES = Set.of(
+            "text/html",
+            "application/xhtml+xml",
+            "image/svg+xml",
+            "application/javascript",
+            "text/javascript",
+            "application/x-msdownload",
+            "application/x-sh",
+            "application/x-executable");
 
     /** Repository for looking up file owners and recipient user accounts. */
     private final UserRepository userRepository;
@@ -54,6 +71,12 @@ public class ShareService {
     private final StorageService storageService;
 
     /**
+     * Asynchronous audit logging service recording share, preview, and download
+     * events.
+     */
+    private final AuditService auditService;
+
+    /**
      * Immutable DTO record representing an explicit user-to-user file share grant.
      *
      * @param id                 UUID of the share record
@@ -70,6 +93,7 @@ public class ShareService {
             String filename,
             String sharedWithUsername,
             SharePermission permission,
+            Instant expiresAt,
             Instant createdAt) {
 
         /**
@@ -86,6 +110,7 @@ public class ShareService {
                     share.getFile().getFilename(),
                     share.getSharedWithUser().getUsername(),
                     share.getPermission(),
+                    share.getExpiresAt(),
                     share.getCreatedAt());
         }
     }
@@ -120,12 +145,14 @@ public class ShareService {
         FileShare share = fileShareRepository.findByFileIdAndSharedWithUserId(fileId, recipient.getId())
                 .map(existing -> {
                     existing.setPermission(request.getPermission());
+                    existing.setExpiresAt(request.getExpiresAt());
                     return existing;
                 })
                 .orElseGet(() -> FileShare.builder()
                         .file(userFile)
                         .sharedWithUser(recipient)
                         .permission(request.getPermission())
+                        .expiresAt(request.getExpiresAt())
                         .build());
 
         if (userFile.getVisibility() == FileVisibility.PRIVATE) {
@@ -136,6 +163,14 @@ public class ShareService {
         FileShare saved = fileShareRepository.save(share);
         log.info("User '{}' shared file '{}' with '{}' (permission={})",
                 ownerUsername, userFile.getFilename(), recipient.getUsername(), request.getPermission());
+
+        auditService.logEvent(
+                owner.getId(),
+                "FILE_SHARE",
+                fileId,
+                "Shared '" + userFile.getFilename() + "' with " + recipient.getUsername()
+                        + " (" + request.getPermission() + ", expiresAt=" + request.getExpiresAt() + ")",
+                null);
         return ShareSummary.fromEntity(saved);
     }
 
@@ -168,6 +203,9 @@ public class ShareService {
 
         log.info("User '{}' revoked share on file '{}' from '{}'",
                 ownerUsername, userFile.getFilename(), recipient.getUsername());
+
+        auditService.logEvent(owner.getId(), "FILE_SHARE_REVOKE", fileId,
+                "Revoked share on '" + userFile.getFilename() + "' from " + recipient.getUsername(), null);
     }
 
     /**
@@ -199,6 +237,7 @@ public class ShareService {
     public List<ShareSummary> listSharedWithMe(String username) {
         User user = getUserByUsername(username);
         return fileShareRepository.findBySharedWithUserId(user.getId()).stream()
+                .filter(share -> !share.isExpired())
                 .map(ShareSummary::fromEntity)
                 .toList();
     }
@@ -247,6 +286,10 @@ public class ShareService {
                     .orElseThrow(() -> new AppException("You do not have permission to access this file",
                             HttpStatus.FORBIDDEN));
 
+            if (share.isExpired()) {
+                throw new AppException("This share link has expired", HttpStatus.GONE);
+            }
+
             if (share.getPermission() != SharePermission.DOWNLOAD) {
                 throw new AppException("You only have READ permission; DOWNLOAD is not allowed",
                         HttpStatus.FORBIDDEN);
@@ -256,6 +299,8 @@ public class ShareService {
         userFile.incrementDownloadCount();
         userFile = userFileRepository.save(userFile);
         Resource resource = storageService.loadAsResource(userFile.getContent().getStoragePath());
+        auditService.logEvent(requester.getId(), "FILE_DOWNLOAD", fileId,
+                "Downloaded shared file '" + userFile.getFilename() + "'", null);
         return new FileDownload(userFile, resource);
     }
 
@@ -278,6 +323,60 @@ public class ShareService {
         userFile.incrementDownloadCount();
         userFile = userFileRepository.save(userFile);
         Resource resource = storageService.loadAsResource(userFile.getContent().getStoragePath());
+        return new FileDownload(userFile, resource);
+    }
+
+    /**
+     * Loads a file for read-only inline preview after verifying owner, public,
+     * {@code READ}, or {@code DOWNLOAD} share access, while blocking XSS-risk MIME
+     * types.
+     *
+     * <p>
+     * Uses {@code readOnly = true} because previewing does not increment
+     * {@code downloadCount}, allowing Hibernate to skip dirty-checking overhead.
+     *
+     * @param requesterUsername username of the authenticated requester
+     * @param fileId            UUID of the target file
+     * @return {@link FileDownload} carrying verified metadata and streamable
+     *         {@link Resource}
+     */
+    @Transactional(readOnly = true)
+    public FileDownload previewSharedFile(String requesterUsername, UUID fileId) {
+        User requester = getUserByUsername(requesterUsername);
+        UserFile userFile = userFileRepository.findById(fileId)
+                .orElseThrow(() -> new ResourceNotFoundException("File not found with id: " + fileId));
+
+        boolean isOwner = userFile.getUser().getId().equals(requester.getId());
+        boolean isPublic = userFile.getVisibility() == FileVisibility.PUBLIC;
+
+        if (!isOwner && !isPublic) {
+            // Unlike downloadSharedFile(), any active share (READ or DOWNLOAD) grants
+            // preview access
+            FileShare share = fileShareRepository.findByFileIdAndSharedWithUserId(fileId, requester.getId())
+                    .orElseThrow(() -> new AppException("You do not have permission to preview this file",
+                            HttpStatus.FORBIDDEN));
+
+            if (share.isExpired()) {
+                throw new AppException("This share link has expired", HttpStatus.GONE);
+            }
+        }
+
+        // Normalize MIME type (e.g., "text/html; charset=utf-8" -> "text/html") before
+        // blocklist check
+        String normalizedMime = userFile.getActualMimeType()
+                .split(";")[0]
+                .trim()
+                .toLowerCase(Locale.ROOT);
+
+        if (BLOCKED_PREVIEW_MIME_TYPES.contains(normalizedMime)) {
+            throw new AppException(
+                    "Inline preview is blocked for potentially unsafe file type: " + normalizedMime,
+                    HttpStatus.FORBIDDEN);
+        }
+
+        Resource resource = storageService.loadAsResource(userFile.getContent().getStoragePath());
+        auditService.logEvent(requester.getId(), "FILE_PREVIEW", fileId,
+                "Previewed file '" + userFile.getFilename() + "'", null);
         return new FileDownload(userFile, resource);
     }
 

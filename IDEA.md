@@ -4,10 +4,10 @@
 
 ---
 
-## 💡 Idea #1: View-Only Content Previewer for `READ` Permission (Google Drive-Style "Viewer Mode")
+## [x] 💡 Idea #1: View-Only Content Previewer for `READ` Permission (Google Drive-Style "Viewer Mode")
 
 - **Date Added**: 2026-12-02
-- **Status**: Planned / Backlog
+- **Status**: Completed (2026-12-12) — `ShareService`, `ShareController`, `SecurityConfig`, `RateLimitFilter`, `static/viewer.html`
 
 ### 1. The Problem Today
 Currently, `SharePermission` has two levels:

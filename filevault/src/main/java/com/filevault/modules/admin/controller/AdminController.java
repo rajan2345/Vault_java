@@ -22,6 +22,8 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import com.filevault.modules.audit.entity.AuditLog;
+import com.filevault.modules.audit.service.AuditService;
 
 import java.util.UUID;
 
@@ -50,6 +52,9 @@ public class AdminController {
      * actions.
      */
     private final AdminService adminService;
+
+    /** Service for querying paginated security audit trail events. */
+    private final AuditService auditService;
 
     /**
      * Retrieves platform-wide Content-Addressable Storage (CAS) deduplication
@@ -128,5 +133,13 @@ public class AdminController {
         log.info("Admin HTTP DELETE /api/v1/admin/files/{}", fileId);
         adminService.deleteAnyFile(fileId);
         return ResponseEntity.ok(ApiResponse.success(null, "File deleted by admin successfully"));
+    }
+
+    @GetMapping("/audit-logs")
+    @Operation(summary = "List security audit logs", description = "Returns a paginated, newest-first audit trail of uploads, shares, previews, downloads, and deletions.")
+    public ResponseEntity<ApiResponse<Page<AuditLog>>> getAuditLogs(
+            @PageableDefault(size = 20, sort = "timestamp", direction = Sort.Direction.DESC) Pageable pageable) {
+        Page<AuditLog> logs = auditService.getAllLogs(pageable);
+        return ResponseEntity.ok(ApiResponse.success(logs, "Audit logs retrieved successfully"));
     }
 }

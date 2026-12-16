@@ -51,12 +51,13 @@
 
 ## 4. 🚦 Current Resume Position
 
-- **Active Feature**: **Idea #1 — View-Only Multi-Media Content Previewer** ([IDEA.md](file:///home/rzn/Projects/filevault_java/IDEA.md))
-- **Phase A (Design & Trade-offs)**: **Completed** (persisted in [DESIGN_1.md](file:///home/rzn/Projects/filevault_java/DESIGN_1.md) & [TECH_STACK.md](file:///home/rzn/Projects/filevault_java/TECH_STACK.md)).
-- **Next Immediate Step**: **Phase B — File 1: `ShareService.java`** (add `previewSharedFile(String requesterUsername, UUID fileId)` allowing Owner / `PUBLIC` / `READ` / `DOWNLOAD` and rejecting XSS-risk MIME types like `text/html`, `image/svg+xml`, executables).
-  - **Remaining files in Idea #1**:
-    1. `ShareService.java` (preview permission + XSS blocklist)
-    2. `ShareController.java` (`GET /api/v1/shares/{fileId}/preview` with `inline`, `nosniff`, `no-store`, and `ResourceRegion` `206 Partial Content` for `audio/*` & `video/*`)
-    3. `SecurityConfig.java` + `RateLimitFilter.java` (permit `/viewer.html` static asset)
-    4. `src/main/resources/static/viewer.html` (Google Drive-style popup/tab viewer using `fetch()` + `Blob` URL)
-    5. Phase C verification + `DEMO_GUIDE.md` + `IDEA.md` sync + SDE-1 Interview Grill + `/project-interview-skill` reminder.
+- **Active Feature**: **Idea #12 — Expiring Share Links + Live `@EnableAsync` Audit Trail** ([IDEA.md](file:///home/rzn/Projects/filevault_java/IDEA.md)).
+- **Completed**:
+  - Phases 1–7 MVP
+  - **Idea #1 — View-Only Multi-Media Content Previewer** (`ShareService`, `ShareController`, `SecurityConfig`, `RateLimitFilter`, `static/viewer.html`). Verified via `curl -I` & `DEMO_GUIDE.md` Demo 9. `interview-prep/` updated with `C06`, `B6`, `Q8–Q11`.
+  - **Idea #12 Phase A** — Persisted in [DESIGN_1.md](file:///home/rzn/Projects/filevault_java/DESIGN_1.md) & [TECH_STACK.md](file:///home/rzn/Projects/filevault_java/TECH_STACK.md).
+- **Next Immediate Step**: **Idea #12 Phase B — File 6 (Final File): `AdminController.java`** (`GET /api/v1/admin/audit-logs`), after user adds `auditService.logEvent(...)` at line 353 of `FileService.java`.
+  - **Completed in Idea #12**: `V2__add_share_expiry.sql`, `FileShare.java`, `ShareRequest.java`, `FilevaultApplication.java`, `ShareService.java`, `FileService.java` (almost done)
+  - **Remaining in Idea #12**:
+    1. `AdminController.java` (`GET /api/v1/admin/audit-logs`)
+    2. Phase C verification + `IDEA.md` (`[x]`) + `DEMO_GUIDE.md` + SDE-1 Interview Grill.

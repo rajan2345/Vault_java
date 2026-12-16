@@ -98,7 +98,8 @@ public class SecurityConfig {
                         .requestMatchers(
                                 "/v3/api-docs/**",
                                 "/swagger-ui/**",
-                                "/swagger-ui.html")
+                                "/swagger-ui.html",
+                                "/viewer.html")
                         .permitAll()
 
                         // Spring Boot Actuator health and metrics probes

@@ -32,6 +32,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 import org.springframework.web.multipart.MultipartFile;
+import com.filevault.modules.audit.service.AuditService;
 
 import java.io.BufferedInputStream;
 import java.io.IOException;
@@ -78,6 +79,9 @@ public class FileService {
 
     /** Apache Tika magic-byte detector for verifying true binary MIME types. */
     private final MimeTypeDetector mimeTypeDetector;
+
+    /** Asynchronous audit logging service recording upload and deletion events. */
+    private final AuditService auditService;
 
     /**
      * Immutable data carrier bundling file metadata and its streamable
@@ -208,6 +212,13 @@ public class FileService {
 
         log.info("User '{}' uploaded '{}' ({} bytes, deduplicated={})",
                 username, filename, fileSize, deduplicated);
+
+        auditService.logEvent(
+                user.getId(),
+                "FILE_UPLOAD",
+                savedFile.getId(),
+                "Uploaded '" + filename + "' (" + fileSize + " bytes, deduplicated=" + deduplicated + ")",
+                null);
         return UploadResponse.of(savedFile, deduplicated);
     }
 
@@ -315,6 +326,8 @@ public class FileService {
         FileContent content = userFile.getContent();
         long fileSize = userFile.getFileSizeBytes();
 
+        String deletedFilename = userFile.getFilename();
+
         // Remove logical reference first and flush to satisfy ON DELETE RESTRICT on
         // file_contents
         userFileRepository.delete(userFile);
@@ -337,6 +350,12 @@ public class FileService {
             log.info("Decremented CAS reference count for hash {} to {}",
                     content.getSha256Hash(), content.getReferenceCount());
         }
+        auditService.logEvent(
+                user.getId(),
+                "FILE_DELETE",
+                fileId,
+                "Deleted '" + deletedFilename + "' (physicalPurged=" + (content.getReferenceCount() == 0) + ")",
+                null);
     }
 
     /**

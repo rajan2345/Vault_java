@@ -21,6 +21,7 @@ Java 27 + Spring Boot + Spring Security (JWT) + PostgreSQL + Flyway + Apache Tik
 - **Per-Identity Token-Bucket Rate Limiting:** Implemented a `Bucket4j` `OncePerRequestFilter` (`RateLimitFilter`) placed after `JwtAuthenticationFilter` in the Spring Security chain to throttle requests per authenticated username (`user:<name>`) or proxy-aware client IP (`X-Forwarded-For`), short-circuiting bursts with HTTP `429 Too Many Requests`, `Retry-After` headers, and RFC 7807 JSON error bodies while bypassing `/swagger-ui` and `/actuator` static assets.
 - **Stateless JWT Security & Granular Sharing:** Built stateless HMAC-signed JWT authentication (`SessionCreationPolicy.STATELESS`), `BCrypt` password hashing, `ROLE_ADMIN` endpoint isolation, and `ShareService` access gates distinguishing owner, `PUBLIC`, `READ`, and `DOWNLOAD` permissions with atomic download-counter tracking.
 - **Dynamic Search & Compliance Schema:** Modeled versioned `PostgreSQL` migrations via `Flyway` (`V1__initial_schema.sql`), dynamic multi-filter search via JPA `Specification` (`UserFileSpecification`), and a non-repudiation `audit_logs` data layer (`AuditService`, `AuditLogRepository`) for paginated user/file activity queries.
+- **View-Only Multi-Media Content Previewer:** Built an inline preview pipeline (`GET /api/v1/shares/{fileId}/preview`) supporting images, GIFs, PDFs, audio, video, and text for owners, `PUBLIC` files, and `READ`/`DOWNLOAD` shares using `@Transactional(readOnly = true)`, `Content-Disposition: inline`, `ResourceRegion` HTTP `206 Partial Content` (`1 MB` chunks), XSS MIME blocking (`image/svg+xml`, `text/html`), `nosniff`/`no-store` headers, and a zero-build `fetch()` + `Blob` URL viewer (`viewer.html`).
 
 ---
 
@@ -33,6 +34,7 @@ Java 27 + Spring Boot + Spring Security (JWT) + PostgreSQL + Flyway + Apache Tik
 | **B3** | Token-Bucket Rate Limiting | `Bucket4j`, `RateLimitFilter`, `429`, `Retry-After` | Why put `RateLimitFilter` after `JwtAuthenticationFilter`? | **Q4** | [C03](../guide-backend/C03-bucket4j-rate-limiting.md) |
 | **B4** | Stateless JWT & Granular Sharing | `SessionCreationPolicy.STATELESS`, `READ` vs `DOWNLOAD` | How do stateless JWT auth and share permissions enforce access? | **Q5, Q6** | [C04](../guide-backend/C04-stateless-jwt-rbac.md) |
 | **B5** | Dynamic Search & Audit Schema | `Flyway`, `Specification`, `audit_logs` | How does dynamic filtering work without SQL injection, and how is audit logging structured? | **Q7** | [C05](../guide-backend/C05-async-audit-and-search.md) |
+| **B6** | View-Only Multi-Media Previewer | `ResourceRegion`, `206 Partial Content`, `inline`, `nosniff`, `viewer.html` | Why `ResourceRegion` over `byte[]`, why block SVG/HTML, and why `fetch()` + `Blob` URL? | **Q8–Q11** | [C06](../guide-backend/C06-inline-media-previewer.md) |
 
 ---
 
@@ -149,6 +151,68 @@ Instead of concatenating raw SQL strings, `UserFileSpecification.withFilters` us
 
 ---
 
+### Q8 Why `ResourceRegion` and HTTP `206 Partial Content` instead of `byte[]` or Base64 JSON?
+- **Pillar**: B6
+- **Trigger**: *"`ResourceRegion` HTTP `206 Partial Content` (`1 MB` chunks)"*
+- **Evaluates**: JVM memory management, streaming I/O, and HTTP media protocols
+- **Study Link**: [C06 View-Only Multi-Media Previewer](../guide-backend/C06-inline-media-previewer.md)
+
+**Interviewer Question**: You need to preview a 50 MB MP4 video for 100 concurrent users. Why did you choose Spring's `ResourceRegion` with HTTP `206` instead of returning `byte[]` or Base64 inside a JSON response?
+
+**Spoken Answer**:
+Returning `byte[]` (`Files.readAllBytes`) would allocate roughly 5 GB of JVM heap across 100 concurrent users and trigger `OutOfMemoryError` or severe GC pauses. Returning Base64 inside JSON is even worse—it inflates payload size by **+33%** and still buffers the whole file in memory on both server and client. By returning `ResourceRegion` with `HttpStatus.PARTIAL_CONTENT` (`206`) and capping each slice at `PREVIEW_CHUNK_SIZE_BYTES = 1 MB` (`Math.min(PREVIEW_CHUNK_SIZE_BYTES, end - start + 1)`), Spring's `ResourceRegionHttpMessageConverter` streams only the requested byte range from disk and writes `Content-Range` automatically—keeping JVM heap usage flat while letting clients seek instantaneously.
+
+**Follow-up 1**: What happens if a client sends `Range: bytes=0-` asking for the entire video?
+**Trigger**: *"capping each slice at `1 MB`"*
+**Spoken Answer**:
+Because we compute `Math.min(PREVIEW_CHUNK_SIZE_BYTES, end - start + 1)`, the server never sends the entire 50 MB in one shot—it returns bytes `0–1048575` (1 MB) with `206 Partial Content` and `Content-Range: bytes 0-1048575/5242880`, and the player fetches subsequent chunks only as playback progresses.
+
+---
+
+### Q9 Why `fetch()` + `Blob` URL instead of putting `?token=<jwt>` in the URL?
+- **Pillar**: B6
+- **Trigger**: *"a zero-build `fetch()` + `Blob` URL viewer (`viewer.html`)"*
+- **Evaluates**: Browser authentication mechanics and token-leak threat modeling
+- **Study Link**: [C06 View-Only Multi-Media Previewer](../guide-backend/C06-inline-media-previewer.md)
+
+**Interviewer Question**: When you pasted `/api/v1/shares/<id>/preview` directly into Chrome, it returned `403`. Why not just accept `?token=<jwt>` as a query parameter so `<img>` and `<video>` work directly?
+
+**Spoken Answer**:
+Standard address-bar navigation, `<img>`, and `<video>` tags don't attach `Authorization: Bearer <jwt>` headers. However, putting a user's real account JWT in a URL query string (`?token=...`) is a security anti-pattern: URLs are recorded in **browser history**, **reverse-proxy/server access logs**, **network monitoring tools**, and **`Referer` headers**. Instead, `viewer.html` uses JavaScript `fetch()` to attach the JWT safely in the `Authorization` header, converts the response into a temporary local `blob:` URL via `URL.createObjectURL(blob)`, and calls `URL.revokeObjectURL(...)` whenever switching files so browser memory doesn't leak.
+
+**Follow-up 1**: What is the trade-off of using `res.blob()` in `viewer.html`, and how would Netflix/Google Drive do it for a 4 GB movie?
+**Trigger**: *"converts the response into a temporary local `blob:` URL"*
+**Spoken Answer**:
+`res.blob()` downloads the full response into browser RAM before playback starts—clean and secure for files up to ~50 MB, **not** ideal for multi-GB videos. In production at Netflix/Drive scale, the backend issues a **short-lived, single-file signed URL** (valid for 30–60 seconds, like AWS S3 presigned URLs) or a scoped `HttpOnly; Secure; SameSite` cookie so `<video src="...">` itself fires automatic `Range` requests against the CDN or `206` endpoint without touching the user's main JWT.
+
+---
+
+### Q10 Why block `image/svg+xml` and `text/html` on inline preview, and what do `nosniff` and `no-store` do?
+- **Pillar**: B6
+- **Trigger**: *"XSS MIME blocking (`image/svg+xml`, `text/html`), `nosniff`/`no-store` headers"*
+- **Evaluates**: Web application security (Stored XSS, MIME sniffing, caching)
+- **Study Link**: [C06 View-Only Multi-Media Previewer](../guide-backend/C06-inline-media-previewer.md)
+
+**Interviewer Question**: You already inspect files with Apache Tika. Why did you still block `image/svg+xml` and `text/html` from inline preview, and why add `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`?
+
+**Spoken Answer**:
+Apache Tika confirms a file *really is* an SVG or HTML file—it doesn't mean it's safe to execute! Unlike PNG/JPEG, **SVG is XML that can embed `<script>` tags**. Serving an uploaded `.svg` or `.html` with `Content-Disposition: inline` on your own origin (`localhost:8080`) executes the attacker's JavaScript inside the victim's browser (**Stored XSS**). We normalize `actualMimeType` (stripping `; charset=utf-8`) and reject `BLOCKED_PREVIEW_MIME_TYPES` with `403`. On allowed previews, `X-Content-Type-Options: nosniff` forbids browsers from guessing/re-interpreting content as HTML/JS, and `Cache-Control: no-store` prevents sensitive previews from staying in browser disk cache (unlike `no-cache`, which still writes to disk and only revalidates). Inside `viewer.html`, text files are rendered with `pre.textContent` rather than `innerHTML` to prevent DOM XSS.
+
+---
+
+### Q11 Why is `previewSharedFile` `@Transactional(readOnly = true)`, and does "no-download" actually prevent copying?
+- **Pillar**: B6
+- **Trigger**: *"`@Transactional(readOnly = true)`"* and *"view-only preview"*
+- **Evaluates**: Spring/Hibernate internals and pragmatic security honesty
+- **Study Link**: [C06 View-Only Multi-Media Previewer](../guide-backend/C06-inline-media-previewer.md)
+
+**Interviewer Question**: Why mark `previewSharedFile` as `@Transactional(readOnly = true)`, and if a user opens a preview in Chrome, can they still steal the file?
+
+**Spoken Answer**:
+Because previewing does **not** increment `downloadCount` or write any row to PostgreSQL, marking the method `readOnly = true` lets Hibernate skip dirty-checking snapshots and allows PostgreSQL to execute in a lighter read-only transaction. As for preventing theft: on the web, **no-download is a UX and policy control, not unbreakable DRM**. `Content-Disposition: inline`, `controlsList="nodownload"`, `draggable = false`, and PDF `#toolbar=0` stop casual Save-As downloads, but bytes must still reach browser RAM to render pixels—so someone can always screenshot or capture the stream via DevTools. Ultra-sensitive enterprise workflows layer server-side page rasterization, dynamic user watermarks, and short-lived expiring access (`IDEA #23`).
+
+---
+
 ## Source Evidence Index
 
 | Topic | Verified Relative Path & Symbol | Maps To |
@@ -161,3 +225,4 @@ Instead of concatenating raw SQL strings, `UserFileSpecification.withFilters` us
 | Stateless JWT & Security Chain | `filevault/src/main/java/com/filevault/config/SecurityConfig.java`, `JwtAuthenticationFilter.java` | B4 / Q5 / C04 |
 | Granular Share & Public Access | `filevault/src/main/java/com/filevault/modules/share/service/ShareService.java`, `ShareController.java` | B4 / Q6 / C04 |
 | Audit Trail Entity & Service | `filevault/src/main/java/com/filevault/modules/audit/service/AuditService.java`, `FilevaultApplication.java` | B5 / Q7 / C05 |
+| Inline Multi-Media Previewer & Range Streaming | `ShareService.java` (`BLOCKED_PREVIEW_MIME_TYPES` L44, `previewSharedFile` L315), `ShareController.java` (`PREVIEW_CHUNK_SIZE_BYTES` L61, `previewSharedFile` L179, `buildPreviewResponse` L249), `SecurityConfig.java` (L102), `RateLimitFilter.java` (L89), `static/viewer.html` | B6 / Q8–Q11 / C06 |

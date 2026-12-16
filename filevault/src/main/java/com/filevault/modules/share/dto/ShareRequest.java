@@ -8,6 +8,8 @@ import lombok.Builder;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import jakarta.validation.constraints.Future;
+import java.time.Instant;
 
 /**
  * Data Transfer Object (DTO) for requesting an explicit file share with another
@@ -38,4 +40,12 @@ public class ShareRequest {
      */
     @NotNull(message = "Share permission is required (READ or DOWNLOAD)")
     private SharePermission permission;
+
+    /**
+     * Optional ISO-8601 UTC expiration timestamp (e.g.,
+     * {@code "2026-12-31T23:59:59Z"}).
+     * Omit or pass {@code null} for a permanent share.
+     */
+    @Future(message = "Expiration timestamp must be in the future")
+    private Instant expiresAt;
 }

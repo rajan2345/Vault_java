@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title> Secure File Vault - View-Only Previewer</title>
+    <style>
+        :root {
+            --bg: #0f172a;
+            --panel: #1e293b;
+            --border: #334155;
+            --text: #f1f5f9;
+            --muted: #94a3b8;
+            --accent: #38bdf8;
+            --err: #f87171;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            font-family: system-ui, -apple-system, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            min-height: 100vh;
+            padding: 20px;
+        }
+
+        .container {
+            max-width: 1000px;
+            margin: 0 auto;
+        }
+
+        h1 {
+            margin: 0 0 6px;
+            font-size: 22px;
+        }
+
+        .sub {
+            color: var(--muted);
+            font-size: 13px;
+            margin: 0 0 18px;
+        }
+
+        .controls {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 14px;
+            display: grid;
+            gap: 10px;
+            margin-bottom: 14px;
+        }
+
+        label {
+            font-size: 12px;
+            color: var(--muted);
+            display: block;
+            margin-bottom: 4px;
+        }
+
+        input {
+            width: 100%;
+            padding: 9px 10px;
+            border-radius: 8px;
+            border: 1px solid var(--border);
+            background: #0b1220;
+            color: var(--text);
+            font-size: 13px;
+        }
+
+        button {
+            background: #0284c7;
+            color: #fff;
+            border: none;
+            padding: 10px 16px;
+            border-radius: 8px;
+            font-weight: 600;
+            cursor: pointer;
+            font-size: 13px;
+            width: fit-content;
+        }
+
+        button:hover {
+            background: #0369a1;
+        }
+
+        #status {
+            font-size: 13px;
+            color: var(--muted);
+            margin-bottom: 12px;
+        }
+
+        #status.error {
+            color: var(--err);
+        }
+
+        .stage {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            min-height: 420px;
+            padding: 16px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: auto;
+        }
+
+        .stage img,
+        .stage video {
+            max-width: 100%;
+            max-height: 75vh;
+            border-radius: 6px;
+        }
+
+        .stage audio {
+            width: 100%;
+            max-width: 600px;
+        }
+
+        .stage iframe {
+            width: 100%;
+            height: 75vh;
+            border: none;
+            border-radius: 6px;
+            background: #fff;
+        }
+
+        .stage pre {
+            width: 100%;
+            margin: 0;
+            white-space: pre-wrap;
+            word-break: break-word;
+            font-family: ui-monospace, monospace;
+            font-size: 13px;
+            line-height: 1.5;
+            background: #0b1220;
+            padding: 16px;
+            border-radius: 8px;
+            max-height: 75vh;
+            overflow: auto;
+            user-select: none;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="container">
+        <h1> Secure File Vault - View-Only Previewer</h1>
+        <p class="sub"> Inline preview for images, GIFs, PDFs, audio, video, and text(Owner, PUBLIC, READ or DOWNLOAD
+            shares). JWT is sent only via <code>Authorization</code> header.</p>
+        <div class="controls">
+            <div>
+                <label for="fileId">File UUID</label>
+                <input id="fileId" type="text" placeholder="e.g. 74e00e42-7d6f-4974-9f4e-25ff736e7222" />
+            </div>
+            <div>
+                <label for="jwt">Bearer JWT Token (paste token without "Bearer ")</label>
+                <input id="jwt" type="password" placeholder="eyJhbGciOi..." />
+            </div>
+            <button onclick="loadPreview()">Load Preview</button>
+        </div>
+
+        <div id="status">
+            Enter a File UUID and JWT, then click <strong>Load Preview</strong>.
+        </div>
+        <div id="stage" class="stage" oncontextmenu="return false;">
+            <span style="color: var(--muted); font-size: 14px;">Preview canvas</span>
+        </div>
+    </div>
+
+    <script>
+        // Track active Blob URL so we free browser RAM when switching files
+        let currentObjectUrl = null;
+
+        // Optional convenience: pre-fill fileId from ?fileId=... (never read JWT from URL!)
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('fileId')) {
+            document.getElementById('fileId').value = params.get('fileId');
+        }
+
+        async function loadPreview() {
+            const fileId = document.getElementById('fileId').value.trim();
+            const jwt = document.getElementById('jwt').value.trim();
+            const status = document.getElementById('status');
+            const stage = document.getElementById('stage');
+
+            if (!fileId || !jwt) {
+                status.className = 'error';
+                status.textContent = 'Please provide both File UUID and Bearer JWT.';
+                return;
+            }
+
+            if (currentObjectUrl) {
+                URL.revokeObjectURL(currentObjectUrl);
+                currentObjectUrl = null;
+            }
+
+            status.className = '';
+            status.textContent = 'Loading preview...';
+            stage.innerHTML = '';
+
+            try {
+                const res = await fetch(`/api/v1/shares/${encodeURIComponent(fileId)}/preview`, {
+                    headers: { Authorization: `Bearer ${jwt}` }
+                });
+
+                if (!res.ok) {
+                    const errText = await res.text();
+                    throw new Error(`HTTP ${res.status}: ${errText}`);
+                }
+
+                const rawType = res.headers.get('Content-Type') || 'application/octet-stream';
+                const mime = rawType.split(';')[0].trim().toLowerCase();
+                status.textContent = `Loaded inline preview (${mime}) — downloadCount NOT incremented.`;
+
+                if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/xml') {
+                    const text = await res.text();
+                    const pre = document.createElement('pre');
+                    pre.textContent = text; // textContent prevents DOM XSS (never use innerHTML!)
+                    stage.appendChild(pre);
+                    return;
+                }
+
+                const blob = await res.blob();
+                currentObjectUrl = URL.createObjectURL(blob);
+
+                if (mime.startsWith('image/')) {
+                    const img = document.createElement('img');
+                    img.src = currentObjectUrl;
+                    img.alt = 'File preview';
+                    img.draggable = false;
+                    stage.appendChild(img);
+                } else if (mime.startsWith('video/')) {
+                    const video = document.createElement('video');
+                    video.src = currentObjectUrl;
+                    video.controls = true;
+                    video.setAttribute('controlsList', 'nodownload');
+                    stage.appendChild(video);
+                } else if (mime.startsWith('audio/')) {
+                    const audio = document.createElement('audio');
+                    audio.src = currentObjectUrl;
+                    audio.controls = true;
+                    audio.setAttribute('controlsList', 'nodownload');
+                    stage.appendChild(audio);
+                } else if (mime === 'application/pdf') {
+                    const iframe = document.createElement('iframe');
+                    iframe.src = `${currentObjectUrl}#toolbar=0`;
+                    stage.appendChild(iframe);
+                } else {
+                    status.textContent = `Preview renderer not available for MIME type: ${mime}`;
+                }
+            } catch (err) {
+                status.className = 'error';
+                status.textContent = err.message;
+            }
+        }
+    </script>
+</body>
+
+</html>

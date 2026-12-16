@@ -101,4 +101,21 @@ public class FileShare {
     @CreationTimestamp
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
+
+    /**
+     * Optional UTC timestamp when this share grant expires.
+     * {@code null} indicates a permanent share that never expires.
+     */
+    @Column(name = "expires_at")
+    private Instant expiresAt;
+
+    /**
+     * Checks whether this share grant has passed its configured expiration time.
+     *
+     * @return {@code true} if {@code expiresAt} is set and strictly in the past;
+     *         {@code false} otherwise
+     */
+    public boolean isExpired() {
+        return expiresAt != null && Instant.now().isAfter(expiresAt);
+    }
 }

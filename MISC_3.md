@@ -68,3 +68,201 @@ Q-3: Compress those 5 Sapiens-tailored Google XYZ resume bullets to 2–3 lines 
 
 5. **Automated Quality Engineering & CI/CD Pipeline (`IDEA #20`)**
    - Enforced release integrity across commits via a **GitHub Actions CI/CD** pipeline running Maven builds, **JUnit 5 / Mockito** unit suites, **Testcontainers (PostgreSQL + Flyway)** integration tests, and SAST scans.
+
+---
+
+Q-4: In Idea #1 (`ShareService.previewSharedFile`): (1) Can the file owner also preview their own files without downloading, and shouldn't `/api/v1/files/{id}/preview` exist too? (2) Why does `previewSharedFile` return `FileDownload` and `Resource` if previewing is supposed to avoid downloading? (3) Are previews blocked/locked for `text/html`, `image/svg+xml`, JavaScript, and executable MIME types—and why?
+
+### 1. Can the File Owner Preview Their Own Files Too?
+- **Yes—already allowed inside `ShareService.previewSharedFile`!**
+  Look at these lines:
+  ```java
+  boolean isOwner = userFile.getUser().getId().equals(requester.getId());
+  if (!isOwner && !isPublic) { ... }
+  ```
+  When the owner calls `previewSharedFile`, `isOwner` is `true`, so they can preview their own `PRIVATE` files even if never shared.
+- **Even cleaner REST ergonomics**: We can also expose **`GET /api/v1/files/{id}/preview`** in `FileController` (or keep `/api/v1/shares/{fileId}/preview` for both owner & recipients) so an owner browsing their own vault doesn't have to call `/shares/...`!
+
+### 2. Why Does `previewSharedFile` Return `FileDownload` and `Resource`? (Isn't `Resource` Downloaded Content?)
+1. **`FileDownload` is just a Java carrier record (a data box), NOT an HTTP download action**:
+   In `FileService.java`, `public record FileDownload(UserFile metadata, Resource resource)` simply bundles two things together:
+   - `metadata` (`UserFile` — filename, `actualMimeType`, file size)
+   - `resource` (`UrlResource` — a lazy stream handle pointing to `./storage/ab/cd/...` on disk)
+   We reused `FileDownload` to avoid creating an identical duplicate record (though renaming it `FileStream` would be semantically cleaner!).
+2. **Every browser preview MUST send bytes over HTTP**:
+   A browser cannot display pixels, play audio/video, or render a PDF unless the bytes travel over the network from server to browser RAM. `UrlResource` does **not** load the file into server heap memory and does **not** force a disk save—it acts like a **straw** streaming bytes on demand.
+3. **What actually controls "View in Browser" vs. "Save to Downloads Folder"?**
+   The **`Content-Disposition` HTTP header** set in the Controller:
+   - `Content-Disposition: attachment` $\rightarrow$ Browser triggers "Save As" and writes to your `Downloads/` folder.
+   - `Content-Disposition: inline` (+ `Accept-Ranges: bytes` / `206 Partial Content` for audio & video) $\rightarrow$ Browser renders the content directly inside the viewer tab without prompting to save!
+
+### 3. Why Are `text/html`, `image/svg+xml`, JS, and Executables Blocked (`403`) on Preview?
+- Yes, those 8 MIME types (`text/html`, `application/xhtml+xml`, `image/svg+xml`, `application/javascript`, `text/javascript`, `application/x-msdownload`, `application/x-sh`, `application/x-executable`) are **intentionally blocked (`403 Forbidden`)** from **`inline` rendering**—not "locked", rather rejected for safety:
+  - **Stored XSS Risk (`text/html`, `image/svg+xml`, `.xhtml`)**: Unlike PNG/JPG, SVG is XML that can hold `<script>...</script>`. Serving uploaded HTML or SVG with `Content-Disposition: inline` on your origin (`localhost:8080`) causes Chrome to **execute the attacker's JavaScript** with access to the victim's JWT/session!
+  - **Executables (`.exe`, `.sh`)**: Browsers cannot render binary executables inline.
+- **Google Drive / GitHub Code-Viewing Alternative (Optional Enhancement)**:
+  If you want users to view `.html` or `.js` **source code** safely (seeing `<html>...</html>` as readable text without running scripts), the server can rewrite the response `Content-Type` to **`text/plain; charset=utf-8`** alongside `X-Content-Type-Options: nosniff` so Chrome prints the source text literally! Otherwise, keeping them in `BLOCKED_PREVIEW_MIME_TYPES` blocks inline preview cleanly (`403`), while authorized `DOWNLOAD` still works.
+
+---
+
+Q-5: Can PDFs be previewed inline since they contain text, and is PDF preview already implemented in my project today?
+
+### 1. Can PDFs Be Previewed Inline?
+- **Yes, 100%!** `application/pdf` is **not** in `BLOCKED_PREVIEW_MIME_TYPES`.
+- When the server returns **`Content-Type: application/pdf`** + **`Content-Disposition: inline; filename="..."`** (plus `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`), modern browsers (Chrome, Firefox, Edge, Safari) use their **built-in PDF viewer** to render all text, pages, and images directly inside the tab or inside an `<iframe>` in `viewer.html` (we can even append `#toolbar=0` to hide the browser's download/print toolbar as a UX control!).
+- *(Security Interview Note: Malicious PDFs can sometimes embed `/JavaScript` or `/Launch` actions. That's a separate Content Disarm & Reconstruction defense planned in `IDEA #25` — Deep Polyglot Threat Firewall & PDF Sanitizer.)*
+
+### 2. Is PDF Preview Implemented in My Project Right Now?
+- **Not yet.** Right now, both `FileController.downloadFile` and `ShareController.downloadSharedFile` send `Content-Disposition: attachment` (which forces a Save-As download).
+- PDF inline preview works as soon as we finish writing **Idea #1**:
+  1. `ShareService.java` *(File 1 — given in chat, waiting for you to apply)*
+  2. `ShareController.java` *(File 2 — `GET /api/v1/shares/{fileId}/preview` returning `Content-Disposition: inline`)*
+  3. `SecurityConfig.java` + `RateLimitFilter.java` *(allow `/viewer.html`)*
+  4. `src/main/resources/static/viewer.html` *(Google Drive-style popup/tab viewer rendering PDFs inside `<iframe>`)*
+
+---
+
+Q-6: What is the meaning of `X-Content-Type-Options` and why is its value `nosniff`? And does `headers.setCacheControl("no-store")` set the browser cache header to `no-store`?
+
+### 1. `X-Content-Type-Options: nosniff`
+- **The Problem (MIME Sniffing)**: Historically, browsers tried to be "helpful" by peeking inside a file's bytes and *ignoring* the server's `Content-Type` header. For example, if a user uploaded a file served as `text/plain` that started with `<html><script>...</script></html>`, older browsers could "sniff" it as HTML and execute the attacker's JavaScript (**XSS**)!
+- **What `nosniff` Does**: It is a strict security order to the browser:
+  > *"Obey the exact `Content-Type` header I sent (verified by Apache Tika). Never guess or execute this content as another type (like HTML/JS)."*
+- **Analogy**: Like stamping a box **"PAPER ONLY — DO NOT TREAT AS FOOD"**.
+
+### 2. `headers.setCacheControl("no-store")`
+- **Yes!** Spring writes the HTTP response header: **`Cache-Control: no-store`**.
+- **Important Interview Distinction (`no-cache` vs `no-store`)**:
+  - **`no-cache`**: Browser *may* store a copy on disk, but must ask the server to revalidate it before showing it again.
+  - **`no-store`** *(what we use)*: Strictest rule—neither the browser nor any proxy/CDN may write any copy of the preview to disk cache. Ideal for sensitive documents viewed on shared devices.
+
+---
+
+Q-7: How does Authentication & JWT actually work in Secure File Vault from login to every protected request?
+
+### 1. Real-World Analogy: The Airport Boarding Pass
+- **Without JWT (Username + Password on every request)**: Like showing your passport and answering security questions at the bathroom door, coffee shop, and boarding gate every 5 minutes.
+- **With Traditional Sessions (`JSESSIONID`)**: The airline writes your name in a giant paper notebook at Gate 1 (`HttpSession` in RAM) and gives you ticket `#42`. Every gate must call Gate 1 to check notebook `#42`.
+- **With Stateless JWT (What we use)**: After checking your password *once* at `/login`, the server prints a **tamper-proof boarding pass** (`eyJhbGci...`) signed with a **secret stamp (HMAC key)** that only the server knows. From then on, *any* server instance can verify your stamp mathematically—zero session table needed!
+
+### 2. What Is Inside a JWT? (`HEADER.PAYLOAD.SIGNATURE`)
+A JWT is just 3 Base64-encoded strings separated by dots (`.`):
+1. **Header**: Signing algorithm (`{"alg": "HS256", "typ": "JWT"}`).
+2. **Payload (Claims)**: Public facts like `{"sub": "alice", "iat": ..., "exp": ...}`. *(Never put passwords or secrets inside—anyone can decode Base64!)*
+3. **Signature**: `HMAC_SHA256(Header + "." + Payload, SECRET_KEY)`. If an attacker edits `"sub": "alice"` to `"sub": "admin"`, the signature won't match and the server immediately rejects it!
+
+### 3. The Two Exact Flows in Secure File Vault
+
+#### Flow A — Login (`POST /api/v1/auth/login`)
+```text
+Client sends { usernameOrEmail, password }
+        │
+        ▼
+AuthService -> AuthenticationManager -> DaoAuthenticationProvider
+  1. Loads user row from PostgreSQL via CustomUserDetailsService
+  2. Compares typed password against BCrypt hash in `users.password_hash`
+        │
+        ├── Wrong password -> 401 Unauthorized
+        └── Correct password -> JwtTokenProvider signs JWT with SECRET_KEY
+                             -> Returns { accessToken: "eyJhbGci..." }
+```
+
+#### Flow B — Every Protected Request (e.g., `GET /api/v1/shares/{id}/preview`)
+```text
+Client sends header:  Authorization: Bearer eyJhbGci...
+        │
+        ▼
+1. JwtAuthenticationFilter (runs BEFORE controllers!)
+   - Extracts token after "Bearer "
+   - Calls tokenProvider.validateToken(jwt)  [checks HMAC signature & expiry]
+   - Loads UserDetails (username + ROLE_USER/ROLE_ADMIN)
+   - Saves Authentication object into SecurityContextHolder (for THIS request only!)
+        │
+        ▼
+2. RateLimitFilter
+   - Reads SecurityContextHolder -> throttles by "user:alice"
+        │
+        ▼
+3. SecurityConfig route matchers
+   - /api/v1/admin/** requires ROLE_ADMIN
+   - All other protected routes require authenticated()
+        │
+        ▼
+4. Controller receives `Authentication authentication`
+   - Calls shareService.previewSharedFile(authentication.getName(), fileId)
+   - When the HTTP response finishes, SecurityContextHolder is wiped clean!
+```
+
+### 4. Why "Stateless"?
+- Spring Security is configured with `SessionCreationPolicy.STATELESS`.
+- The server remembers **nothing** about logged-in users between requests. If you hit `GET /preview` *without* the `Authorization: Bearer ...` header—even 1 second after logging in—the server treats you as a complete stranger (`401`/`403`)!
+
+---
+
+Q-8: When I paste `http://localhost:8080/api/v1/shares/<id>/preview` into Chrome's address bar, why does it say "Access denied", and how do real apps solve this?
+
+### 1. Why the Browser Address Bar Gets Denied (`403`)
+- Your instinct is **100% right**: pasting a URL directly into Chrome sends a plain `GET` request with **no `Authorization: Bearer <jwt>` header**, so Spring Security's filter chain rejects it immediately!
+- (Also make sure you paste the *actual UUID* printed by `echo $JPG_ID`, not the literal text `$JPG_ID`!)
+
+### 2. How to See the Preview in Chrome Right Now
+Use **`http://localhost:8080/viewer.html`** (which we built in Idea #1 File 4!):
+1. In your terminal (`fish`), print the actual values:
+   - `echo $JPG_ID`
+   - `echo $ALICE_TOKEN`
+2. Open **`http://localhost:8080/viewer.html`** in Chrome.
+3. Paste the UUID + JWT (without the word `Bearer`) and click **Load Preview**.
+   `viewer.html` uses JavaScript `fetch()` to attach `Authorization: Bearer <jwt>`, receives `200 OK`, and renders the JPG/MP4/MP3/PDF/TXT right inside the browser!
+
+### 3. How Production Apps (Google Drive / S3) Let You Open a Preview URL Directly
+Three industry patterns:
+1. **Short-Lived Signed Preview URL** (S3 / Google Drive): Generate a temporary, scoped URL (`/preview?expires=...&sig=...`) valid for 30–60 seconds—**never** putting your real account JWT in the URL.
+2. **`HttpOnly; Secure; SameSite` Cookie**: Browsers attach cookies automatically on address-bar `GET`, `<img>`, and `<video>` requests (requires CSRF protection).
+3. **`fetch()` + `Blob` URL** *(what `viewer.html` uses)*: Keeps your JWT out of URLs/logs/history and avoids CSRF completely.
+
+---
+
+Q-9: Give me a simple, non-technical big-picture summary of what I am actually building in Idea #12 before diving into the tech details.
+
+### The 2 Things You Are Building (Product View)
+
+1. **Auto-Expiring File Shares (Like Temporary Google Drive / WhatsApp View Links)**
+   - **Before**: When Alice shares a file with Bob, Bob can access it **forever** unless Alice remembers to manually revoke it.
+   - **After**: When sharing, Alice can optionally set an expiration time (e.g., *"expires in 1 hour"* or *"expires tomorrow at 5 PM"*).
+     - Before expiry $\rightarrow$ Bob previews/downloads normally (`200 OK`).
+     - After expiry $\rightarrow$ The share disappears from Bob's *Shared With Me* list, and trying to open it directly returns **"Link Expired (`410 Gone`)"**—automatically, zero manual cleanup needed!
+
+2. **Real Activity Security Camera ("Audit Log") Switched On**
+   - **Before**: The `audit_logs` table and `AuditService` exist in your project, **but nothing is actually recording events** (like a security camera bolted to the wall without being plugged into power!).
+   - **After**: Every time someone **uploads**, **deletes**, **shares**, **revokes**, **previews**, or **downloads** a file, a background worker quietly writes a permanent record (*who did what, which file, when*) into `audit_logs`—without slowing down the user. Admins can view the live timeline at `GET /api/v1/admin/audit-logs`.
+
+---
+
+Q-10: Why is a Flyway database migration (`V2__add_share_expiry.sql`) needed here if this feature is just logging events and checking timestamps?
+
+### 1. Two Separate Features — Only One Needs a New Column!
+- **Audit Logging (`audit_logs` table)**: **Already exists** in `V1__initial_schema.sql`! Turning on `@EnableAsync` and calling `AuditService.logEvent(...)` needs **ZERO** database migration.
+- **Expiring Share Links (`file_shares` table)**: Look at `file_shares` in `V1__initial_schema.sql` right now—it only has:
+  `id | file_id | shared_with_user_id | permission | created_at`
+  There is **NO column** to store *"when does this share expire?"* (`expires_at`)!
+
+### 2. What "Migration" Means Here (It Does NOT Mean Moving Servers!)
+- In backend engineering, a **schema migration** (Flyway `V2__...sql`) simply means **updating the structure of an existing table**—here, adding one nullable column (`expires_at`) and one partial index to `file_shares`—while **keeping all existing rows safe**!
+- Existing shares automatically get `expires_at = NULL` (meaning "never expires").
+- **Why not just edit `V1__initial_schema.sql`?**
+  Because Flyway already ran `V1` and saved its checksum in `flyway_schema_history`. If you edit `V1`, Spring Boot crashes at startup with a checksum mismatch error! Adding `V2__add_share_expiry.sql` is the safe, production-grade way to evolve any live database.
+
+---
+
+Q-11: Why do we even need to think about `@Transactional(readOnly = true)` when calling `auditService.logEvent(...)`? Doesn't audit just log events regardless of the transaction?
+
+### Because Writing an Audit Log IS a Database `INSERT`!
+- In **PostgreSQL**, `@Transactional(readOnly = true)` forbids **any `INSERT`, `UPDATE`, or `DELETE`** inside that transaction.
+- `auditService.logEvent(...)` executes `auditLogRepository.save(auditLog)` — which is an **`INSERT INTO audit_logs ...`**.
+- **Without `@Async` (or if `@EnableAsync` is missing)**: `logEvent(...)` runs on the **exact same thread and transaction** as `previewSharedFile(...)` (`readOnly = true`). PostgreSQL rejects it with:
+  `ERROR: cannot execute INSERT in a read-only transaction`!
+- **With `@Async` + `@EnableAsync`**: Spring runs `logEvent(...)` on a **separate background thread**. Because Spring binds transactions per thread (`ThreadLocal`), the background thread does **not** inherit the HTTP thread's `readOnly = true` flag—it opens its own fresh **read-write** transaction and inserts the audit row cleanly!
+
+### Extra Interview Bonus
+Because `AuditService.logEvent(...)` catches exceptions in a `try/catch`, forgetting `@EnableAsync` would cause `previewSharedFile(...)` audit writes to **fail silently in logs** instead of saving to PostgreSQL!
+
