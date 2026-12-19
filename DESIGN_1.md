@@ -122,3 +122,108 @@ Today, two real gaps exist in the codebase:
    - Notice in `AuditService.java` line 80–82, the 3-arg overload calls `logEvent(userId, action, null, details, null)` directly (`this.logEvent(...)`). Because both are annotated `@Async`, callers from *outside* `AuditService` (`ShareService`, `FileService`) hit the proxy properly and run asynchronously!
 3. **Why Partial Index (`WHERE expires_at IS NOT NULL`)**:
    - In PostgreSQL, if 80% of shares never expire (`NULL`), a partial index only indexes the 20% of rows that *do* have an expiration timestamp—saving disk space and making future expiry-cleanup jobs lightning fast!
+
+---
+
+## Feature #3: CAS Upload Concurrency Race Protection & `Idempotency-Key` (`IDEA #28`)
+
+### 1. The 3 Real Problems We Are Solving
+
+Right now, `FileService.uploadFile(...)` works fine for **one user uploading at a time**, **but** breaks under two real-world conditions:
+
+1. **Problem A — Concurrent New-Hash Crash**:
+   Suppose Alice and Bob upload the exact same brand-new `invoice.pdf` at the exact same millisecond:
+   - Thread A checks `findBySha256Hash` $\rightarrow$ empty!
+   - Thread B checks `findBySha256Hash` $\rightarrow$ empty!
+   - Thread A inserts into `file_contents` $\rightarrow$ succeeds.
+   - Thread B tries to insert the same `sha256_hash` $\rightarrow$ **crashes** with `DataIntegrityViolationException`!
+
+2. **Problem B — Lost Update on `reference_count`**:
+   Suppose `invoice.pdf` already has `reference_count = 1`. Two users upload it at the same millisecond:
+   - Both threads read `referenceCount = 1` into Java.
+   - Both add `1 + 1 = 2` in Java memory.
+   - Both save `2` to PostgreSQL $\rightarrow$ **one increment is lost!** (`2` instead of `3`).
+
+3. **Problem C — Flaky Network Retry**:
+   A user taps "Upload" on mobile Wi-Fi. Our server saves the file, **but** the Wi-Fi drops before the phone receives `201 Created`. The phone retries the exact same request $\rightarrow$ creating a duplicate upload or `409 Conflict`.
+
+---
+
+### 2. Tech #1: PostgreSQL Atomic `UPSERT` (`INSERT ... ON CONFLICT DO UPDATE`)
+
+#### What Is It & What Does It Implement?
+Instead of Java running two separate steps (`SELECT` $\rightarrow$ `if/else` $\rightarrow$ `INSERT` or `UPDATE`), PostgreSQL's `INSERT ... ON CONFLICT DO UPDATE` (often called **`UPSERT`**) combines **"insert if new, or increment if it already exists"** into **one single atomic SQL statement**.
+
+#### Real-World Analogy
+Doing `refCount = refCount + 1` in Java is like two bank tellers reading `$100` on paper and both writing `$101`. Letting PostgreSQL do `reference_count = file_contents.reference_count + 1` is like one locked ledger where Teller B automatically waits 1 millisecond until Teller A finishes, then adds `+1` on top of the updated value.
+
+#### How It Works Under the Hood
+```text
+Thread A & Thread B both send:
+  INSERT INTO file_contents (..., sha256_hash, ..., reference_count)
+  VALUES (..., 'a94a...', ..., 1)
+  ON CONFLICT (sha256_hash)
+  DO UPDATE SET reference_count = file_contents.reference_count + 1;
+
+PostgreSQL execution:
+  1. Thread A grabs the row-index lock on 'a94a...', inserts row (reference_count = 1).
+  2. Thread B sees the unique index conflict, waits for Thread A, then runs DO UPDATE
+     -> reference_count becomes 2!
+  Result: ZERO crashes, ZERO lost updates!
+```
+
+#### Why This Over Alternatives?
+- **Vs. `synchronized` in Java**: `synchronized` only locks threads inside **one single JVM**. If you scale to 2 Spring Boot servers behind a load balancer, Server 1 and Server 2 will still collide! PostgreSQL `UPSERT` works across **all** servers.
+- **Vs. JPA `findBySha256Hash` + `save()`**: Separate read-then-write suffers from both `DataIntegrityViolationException` and Lost Updates under concurrency.
+
+---
+
+### 3. Tech #2: JPA Pessimistic Row Locking (`@Lock(LockModeType.PESSIMISTIC_WRITE)`)
+
+#### What Is It & What Does It Implement?
+`@Lock(LockModeType.PESSIMISTIC_WRITE)` is a Spring Data JPA annotation that tells Hibernate to emit **`SELECT ... FOR UPDATE`** in PostgreSQL. It locks **only that specific `file_contents` row** until the current `@Transactional` method finishes.
+
+#### Why Do We Need It on `deleteFile(...)`?
+Imagine Alice deletes `invoice.pdf` (`reference_count = 1`) at the exact same millisecond Charlie uploads `invoice.pdf`:
+- Without a row lock, Alice could see `reference_count == 0` and delete the physical file from `./storage/` **at the exact moment** Charlie's upload increments it!
+- With `PESSIMISTIC_WRITE`, PostgreSQL forces Alice's delete and Charlie's increment on *that same hash* to happen one after another cleanly (while uploads of *other* files run 100% in parallel!).
+
+#### Why This Over Alternatives?
+- **Vs. No Lock**: Risks deleting a physical file on disk while another user's upload just linked to it.
+- **Vs. Optimistic Locking (`@Version`)**: Optimistic locking throws an exception and fails the request when a conflict happens; `PESSIMISTIC_WRITE` cleanly queues the second thread for a few microseconds so the user's request succeeds.
+
+---
+
+### 4. Tech #3: Database-Backed `Idempotency-Key` (`V3__add_idempotency_keys.sql`)
+
+#### What Is It & What Does It Implement?
+An **`Idempotency-Key`** is a unique client-generated ID (like a UUID) sent in the HTTP header (`Idempotency-Key: 550e8400-...`).
+"Idempotent" means: **running the exact same request 1 time or 5 times produces the exact same result and charges quota only once.**
+
+#### How It Works Under the Hood
+We add a new Flyway migration `V3__add_idempotency_keys.sql` with:
+- `user_id`, `idempotency_key`, `file_id`, `deduplicated`, `created_at`
+- **`CONSTRAINT uq_idempotency_user_key UNIQUE (user_id, idempotency_key)`**
+
+```text
+POST /api/v1/files/upload  (Header: Idempotency-Key: abc-123)
+         │
+         ▼
+1. Check `idempotency_keys` for (user_id, 'abc-123')
+   ├── FOUND (Retry!) ──► Return the already-saved UploadResponse immediately!
+   │                      (0 disk writes, 0 extra quota charged!)
+   └── NOT FOUND      ──► Run normal upload + save (user_id, 'abc-123', file_id)
+                          inside the SAME @Transactional block!
+```
+
+#### Why This Over Alternatives?
+- **Vs. In-Memory `ConcurrentHashMap`**: Lost whenever Spring Boot restarts, and fails if a retry hits a second server instance.
+- **Vs. Global `idempotency_key` without `user_id`**: Scoping by `(user_id, idempotency_key)` prevents User B from accidentally colliding with User A's key.
+
+---
+
+### 5. Exact Files We Will Build in Phase B (One File at a Time)
+1. `V3__add_idempotency_keys.sql` — Flyway migration creating `idempotency_keys`
+2. `IdempotencyKey.java` + `IdempotencyKeyRepository.java` — Entity & lookup repository
+3. `FileContentRepository.java` — Atomic PostgreSQL `UPSERT` + `PESSIMISTIC_WRITE` locked finder
+4. `FileService.java` + `FileController.java` — Wire `Idempotency-Key` header + atomic CAS upsert & locked delete

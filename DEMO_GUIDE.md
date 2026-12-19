@@ -433,3 +433,42 @@ curl -s "http://localhost:8080/api/v1/admin/audit-logs?page=0&size=10" \
    - Login as an `ROLE_ADMIN` user, click **Authorize**, and execute **`GET /api/v1/admin/audit-logs`** $\rightarrow$ verify `FILE_SHARE` and `FILE_PREVIEW` entries appear!
 
 > **What to say**: *"Flyway `V2` evolved `file_shares` with a partial index on `expires_at`, `@Future` rejects invalid timestamps at the boundary, expired grants return `410 Gone`, and `@EnableAsync` + `@Async` offload audit writes off Tomcat's HTTP thread."*
+
+---
+
+### Demo 11: CAS Upload Concurrency Race Protection & `Idempotency-Key` (`IDEA #28`)
+**Goal**: Prove retried uploads with the same `Idempotency-Key` return the **exact same `file.id`** without creating duplicates or double-charging quota, and verify `idempotency_keys` in PostgreSQL.
+
+#### Step 1: Test `Idempotency-Key` Retry (`fish` + `curl`)
+```fish
+set ALICE_TOKEN (curl -s -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"alice","password":"Password123!"}' | jq -r '.data.accessToken')
+
+echo "Idempotency test "(date) > /tmp/idem_demo.txt
+
+# 1. First upload with Idempotency-Key
+curl -s -X POST http://localhost:8080/api/v1/files/upload \
+  -H "Authorization: Bearer $ALICE_TOKEN" \
+  -H "Idempotency-Key: idem-demo-001" \
+  -F "file=@/tmp/idem_demo.txt" | jq '.data.file.id'
+
+# 2. Retry the EXACT same upload with the SAME Idempotency-Key -> returns identical UUID!
+curl -s -X POST http://localhost:8080/api/v1/files/upload \
+  -H "Authorization: Bearer $ALICE_TOKEN" \
+  -H "Idempotency-Key: idem-demo-001" \
+  -F "file=@/tmp/idem_demo.txt" | jq '.data.file.id'
+```
+
+#### Step 2: Verify `idempotency_keys` in PostgreSQL
+```fish
+docker exec -it (docker ps -qf "ancestor=postgres:16-alpine") psql -U vault_user -d filevault_db \
+  -c "SELECT idempotency_key, file_id, deduplicated, created_at FROM idempotency_keys;"
+```
+
+#### Step 3: Swagger UI Walkthrough (`http://localhost:8080/swagger-ui/index.html`)
+1. Authorize as `alice` via `POST /api/v1/auth/login` + **Authorize**.
+2. Expand **`POST /api/v1/files/upload`** $\rightarrow$ **Try it out** $\rightarrow$ enter `Idempotency-Key: swagger-retry-1`, pick any file, click **Execute** (note `data.file.id`).
+3. Click **Execute** a second time with the **same** `Idempotency-Key: swagger-retry-1` $\rightarrow$ confirm the **exact same `data.file.id`** is returned without `409 Conflict` or extra quota used!
+
+> **What to say**: *"PostgreSQL `INSERT ... ON CONFLICT DO UPDATE RETURNING reference_count` eliminates simultaneous new-hash crashes and Java lost updates across multiple app nodes, `@Lock(PESSIMISTIC_WRITE)` serializes deletes per content row, and `(user_id, idempotency_key)` makes upload retries safe even across server restarts."*

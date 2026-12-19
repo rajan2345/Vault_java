@@ -1,6 +1,57 @@
-# Secure File Vault — Future Feature Ideas & Enhancements
+# Secure File Vault — Future Feature Ideas & Master Checklist
 
 > 💡 **Purpose**: A living backlog of product and architectural ideas to extend the Secure File Vault beyond the core 59-step MVP.
+
+---
+
+## ✅ Master Implementation Checklist (At-a-Glance Status)
+
+| # | Feature Idea | Status |
+| :--- | :--- | :--- |
+| **#1** | View-Only Multi-Media Content Previewer (`READ` + `206` Range + `viewer.html`) | **[x] Done** *(2026-12-12)* |
+| **#12** | Expiring Share Links (`V2` Migration + `410 Gone`) & Live `@EnableAsync` Audit Trail *(Part 1)* | **[x] Done** *(2026-12-16)* |
+| **#28** | CAS Upload Concurrency Race Protection & `Idempotency-Key` | **[x] Done** *(2026-12-19)* |
+| **#17** | Redis Distributed Caching (`@Cacheable`/`@CacheEvict`) & Distributed Rate Limiting | [ ] Next (#1 in SDE-1 Order) |
+| **#27** | HTTP Conditional Caching (`ETag` + `304 Not Modified` + `immutable`) | [ ] Next (#3 in SDE-1 Order) |
+| **#20** | Enterprise Testing Pyramid (`JUnit 5` + `Mockito` + `Testcontainers`) & CI/CD | [ ] Next (#4 in SDE-1 Order) |
+| **#3** | Cloud Object Storage (AWS S3 / MinIO) + Presigned URLs | [ ] Planned (#5 in SDE-1 Order) |
+| **#6** | Soft Delete, Trash Bin & `@Scheduled` Background Garbage Collector | [ ] Planned (#6 in SDE-1 Order) |
+| **#10** | Refresh Tokens, Redis JWT Blacklist, 2FA/TOTP & OAuth2 Login | [ ] Planned (#7 in SDE-1 Order) |
+| **#16** | Customer Webhooks & Transactional Outbox Pattern | [ ] Planned (#8 in SDE-1 Order) |
+| **#24** | Cryptographic Proof-of-Integrity & Hash-Chained Audit Ledger ("Digital Notary") | [ ] Planned (#9 Standout!) |
+| **#23** | Self-Destructing "Zero-Retention" KYC Dropzone (EXIF Strip + Watermark) | [ ] Planned (#10 Standout!) |
+| **#19** | Observability Stack (OpenTelemetry + Prometheus + Grafana + Loki) | [ ] Planned |
+| **#2** | Production Load, Stress & 1M-Request Benchmark Testing (k6 / JMeter) | [ ] Planned |
+| **#4** | Chunked Resumable Multipart Uploads & Sub-File Block Dedup | [ ] Planned |
+| **#5** | File Versioning & Instant Rollback History | [ ] Planned |
+| **#7** | Event-Driven Async Media Pipeline (Kafka / RabbitMQ / Redis Streams) | [ ] Planned |
+| **#8** | Encryption at Rest (AES-256-GCM Envelope Encryption + KMS) | [ ] Planned |
+| **#9** | Automated Virus & Malware Scanning (ClamAV Docker) | [ ] Planned |
+| **#11** | Developer API Keys (`fv_live_...` Scoped Tokens) | [ ] Planned |
+| **#13** | Full-Text Search & Tagging (`file_tags` + PostgreSQL `tsvector`) | [ ] Planned |
+| **#14** | Multi-Tenant Organizations / Team Workspaces | [ ] Planned |
+| **#15** | Usage Metering, Plan Tiers & Stripe Billing | [ ] Planned |
+| **#18** | Transactional Email Service (SMTP / Mailpit) | [ ] Planned |
+| **#21** | Universal Embeddable Storage BaaS Plugin (`UploadThing` / `Cloudinary` Model) | [ ] Planned |
+| **#22** | Zero-Trust AI / RAG Document Firewall (Semantic PII Pseudonymization) | [ ] Planned |
+| **#25** | Deep Polyglot Threat Firewall & PDF Sanitizer (CDR) | [ ] Planned |
+| **#26** | One-Click Compliance Pack Exporter (SOC2 / HIPAA / DPDP) | [ ] Planned |
+
+---
+
+## 🎯 Recommended SDE-1 Interview Order (Why Build in This Exact Sequence?)
+
+Based on real 2025–2026 Java/Spring Boot SDE-1 interviews, interviewers focus heavily on **Concurrency, Caching (Redis + HTTP), Testing (Mockito + Testcontainers), Cloud Storage (`S3` Presigned URLs), and Reliability Patterns**:
+
+1. **`#28` CAS Concurrency Race Protection & `Idempotency-Key`** *(1–2 files)* — Directly answers the #1 concurrency question interviewers ask on your CAS project (*"What happens when two users upload the exact same brand-new file at the exact same millisecond?"* + idempotent retries!).
+2. **`#17` Redis Distributed Caching & Rate Limiting** *(Docker + Spring Cache)* — Covers Cache-Aside (`@Cacheable` / `@CacheEvict`), TTLs, Cache Stampede/Penetration, and upgrading Bucket4j from single-JVM `ConcurrentHashMap` to Redis.
+3. **`#27` HTTP Conditional Caching (`ETag` + `304 Not Modified`)** *(1 file)* — Connects SHA-256 immutability to HTTP browser/CDN caching (`ETag`, `If-None-Match`, `Cache-Control: immutable`).
+4. **`#20` Testing Pyramid (`JUnit 5`, `Mockito`, `Testcontainers`) + GitHub Actions CI** — Proves you write isolated unit tests + real Docker PostgreSQL integration tests (never fake H2 shortcuts!).
+5. **`#3` S3 / MinIO + Presigned URLs** — Uses your existing `StorageService` interface (Dependency Inversion!) to stream directly to object storage without overloading Spring Boot Tomcat threads.
+6. **`#6` Soft Delete + `@Scheduled` Trash GC** — Covers cron jobs, idempotent cleanup, and database N+1 / batching pitfalls.
+7. **`#10` Refresh Tokens + Redis JWT Revocation** — Answers *"How do you force-logout a stolen stateless JWT?"*
+8. **`#16` Transactional Outbox & Signed Webhooks** — Covers the Dual-Write problem and exponential backoff retries.
+9. **`#24` / `#23` Standout Novel Feature (Digital Notary or KYC Dropzone)** — Gives your project a memorable *"Fix My Itch"* differentiator no clone has!
 
 ---
 
@@ -136,11 +187,11 @@ Validate that the Secure File Vault can sustain high concurrency and **1,000,000
 - **The Feature**: Let users generate API keys so scripts/CI pipelines can upload files without logging in interactively. Display the raw key **once** on creation, store only its SHA-256 hash in PostgreSQL, attach scopes (`files:read`, `files:write`, `vault:admin`), and track `lastUsedAt`.
 - **What It Teaches**: Custom Spring Security `OncePerRequestFilter` supporting *both* `Authorization: Bearer <jwt>` and `X-API-Key: fv_live_...`, scoped authorization, secret hashing.
 
-### 💡 Idea #12: Expiring, Password-Protected & One-Time Share Links + Complete Audit Wiring
-- **The Feature**:
-  - Add `expiresAt`, `maxDownloads`, `downloadCount`, and `passwordHash` to public share links (with random opaque share tokens instead of raw `fileId` UUIDs).
-  - Wire **`AuditService.logEvent(...)`** (already built in Step 59!) into `AuthService`, `FileService`, `ShareService`, and `AdminService` + expose `GET /api/v1/admin/audit-logs` + record real client IP addresses!
-- **What It Teaches**: Time-bound capability URLs, non-repudiation auditing in practice, Spring AOP (`@Aspect`) for zero-boilerplate cross-cutting logging.
+### [x] 💡 Idea #12: Expiring Share Links + Complete `@EnableAsync` Audit Wiring *(Part 1 Completed 2026-12-16)*
+- **Completed**:
+  - Flyway `V2__add_share_expiry.sql` (`expires_at` + partial index), `FileShare.isExpired()`, `@Future` validation, HTTP `410 Gone` on expired shares, and filtering expired grants from `/shared-with-me`.
+  - Activated `@EnableAsync` on `FilevaultApplication`, wired `AuditService.logEvent(...)` into `ShareService` & `FileService`, and exposed `GET /api/v1/admin/audit-logs`.
+- **Optional Part 2 (Future)**: Add `maxDownloads` + `passwordHash` + opaque random tokens to public share links.
 
 ### 💡 Idea #13: Full-Text Search & File Tagging (`file_tags` + PostgreSQL `tsvector` / Elasticsearch)
 - **The Feature**: Expose the `file_tags` table we already created in `V1__initial_schema.sql`! Add endpoints to tag/untag files (`#tax`, `#invoice`), plus full-text search across filenames, tags, and extracted PDF text using PostgreSQL GIN indexes (`tsvector`) or **Elasticsearch**.
@@ -274,6 +325,20 @@ Validate that the Secure File Vault can sustain high concurrency and **1,000,000
 ### 💡 Idea #26: One-Click Compliance Pack Exporter (SOC2 / HIPAA / DPDP Act)
 - **The Real-World Itch**: Startups fail enterprise security reviews because they cannot cleanly prove *who accessed what, when access was revoked, and whether deleted PII was truly purged from disk*.
 - **The Novel Solution**: Add **`GET /api/v1/admin/compliance-pack`** to generate a signed JSON/CSV bundle combining hash-chained `audit_logs`, `FileShare` permission history, and physical CAS shred confirmations (`reference_count == 0` deletion proofs) for instant auditor sign-off!
+
+---
+
+## Tier 7: Core Backend Engineering Gaps (Caching, HTTP & Concurrency)
+
+### 💡 Idea #27: HTTP Conditional Caching (`ETag` + `304 Not Modified` + Immutable CDN Cache)
+- **The Feature**: On `GET /api/v1/shares/public/{fileId}/download`, emit `ETag: "<sha256_hash>"` and `Cache-Control: public, max-age=31536000, immutable`. If the client sends `If-None-Match: "<sha256_hash>"`, short-circuit with **`304 Not Modified`** and zero disk/network transfer!
+- **What It Teaches**: Browser/CDN conditional caching (`ETag` vs `Last-Modified`), why CAS hashes make `immutable` caching 100% safe without stale-cache bugs.
+
+### [x] 💡 Idea #28: CAS Upload Concurrency Race Protection & `Idempotency-Key` Support *(Completed 2026-12-19)*
+- **Completed**:
+  - Atomic PostgreSQL `INSERT ... ON CONFLICT (sha256_hash) DO UPDATE ... RETURNING reference_count` (`FileContentRepository.upsertAndReturnRefCount`).
+  - Pessimistic write row lock (`@Lock(LockModeType.PESSIMISTIC_WRITE)`) on `FileContent` during `deleteFile(...)`.
+  - Flyway `V3__add_idempotency_keys.sql`, `IdempotencyKey` entity/repository, and optional `Idempotency-Key` header in `FileController` / `FileService`.
 
 
 

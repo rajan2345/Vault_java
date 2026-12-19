@@ -34,11 +34,11 @@ Build production-grade backend features from `IDEA.md` **step-by-step with 100% 
 
 4. **STEP-BY-STEP FEATURE PACE (3-PHASE LOOP, ONE FILE AT A TIME)**:
    Work **one feature slice at a time** from `IDEA.md` (and **one file at a time** during coding):
-   - **Phase A — Design & Tech-Stack Trade-offs**: Before providing code, explain:
-     1. The problem & API/DB design.
-     2. **Design & Tech-Stack Trade-offs** (*"Why approach A over B?"* and *"Why this Spring Boot / Java / PostgreSQL tool instead of alternatives like raw JDBC, MongoDB, sessions, or `byte[]`?"*). Persist new tech-stack decisions into **`TECH_STACK.md`**.
-     3. **Under-the-hood internals** (Spring filter chain, Hibernate SQL/flushing, transactions, locking, memory/streaming).
-     4. Persist the complete Phase A design & trade-off breakdown into the active design file (**`DESIGN_1.md`**).
+   - **Phase A — Design & Tech-Stack Trade-offs**: Before providing code, explain in **clean, spacious, beginner-friendly formatting** (avoiding dense walls of text):
+     1. **The Problem & API/DB Design** (plain-English problem + real-world analogy).
+     2. **Teach Each Chosen Tech First, Then Compare ("What Is It?" $\rightarrow$ "How Does It Work?" $\rightarrow$ "Why This Over Alternatives?")**: Always explain what the chosen Spring Boot / Java / PostgreSQL feature actually *is* and *what* it implements before comparing it to alternatives (`synchronized`, `HashMap`, raw JDBC, `byte[]`, etc.). Persist concise comparisons into **`TECH_STACK.md`**.
+     3. **Under-the-hood internals** (Spring filter chain, Hibernate SQL/flushing, transactions, row locking, memory/streaming).
+     4. Persist the complete, well-formatted Phase A breakdown into the active design file (**`DESIGN_1.md`**).
    - **Phase B — Guided Manual Implementation (Chat-Only, File-by-File)**:
      1. Provide one file's code in chat at a time, starting with a plain-English concept explanation + real-world analogy, followed by a line-by-line / annotation breakdown (with comparison tables and ASCII diagrams where helpful).
      2. Wait for the user to write/apply and confirm the file before moving to the next file.

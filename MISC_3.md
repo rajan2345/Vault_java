@@ -222,6 +222,61 @@ Three industry patterns:
 
 ---
 
+Q-12: Audit the entire project for Caching and other core Backend Engineering concepts—what is already applied (with concrete examples), and what is still missing?
+
+### Part 1: Caching & Core Backend Concepts ALREADY Applied in FileVault
+
+| Concept | Exact Place in Your Code | Real Example & How It Works |
+| :--- | :--- | :--- |
+| **1. In-Memory Cache (`ConcurrentHashMap`)** | `RateLimitService.java` (`buckets.computeIfAbsent`) | Caches each caller's Bucket4j `Bucket` in RAM (`"user:alice"` / `"ip:127.0.0.1"`) so we don't allocate a new bucket on every HTTP request. *(Limitation: single-JVM only, no TTL eviction.)* |
+| **2. Connection Pooling (HikariCP)** | `application.yaml` (`maximum-pool-size: 10`) | Keeps 10 warm TCP connections to PostgreSQL open in a pool so requests borrow a connection in microseconds instead of doing slow TCP+SSL+auth handshakes on every query. |
+| **3. Hibernate 1st-Level Cache + `flush()`** | `FileService.deleteFile()` (`flush()` before `delete(content)`) | Hibernate caches entities inside the current `@Transactional` session. Deleting `user_files` calls `flush()` first so PostgreSQL sees the child delete before `ON DELETE RESTRICT` checks `file_contents`. |
+| **4. Explicit HTTP Cache Opt-Out (`no-store`)** | `ShareController.buildPreviewResponse()` | Sets `Cache-Control: no-store` so browsers/proxies **never** save private file previews onto disk cache. |
+| **5. Content-Addressable Storage (CAS) + Hex Sharding** | `FileService.uploadFile()` + `LocalStorageServiceImpl.store()` | Deduplicates identical SHA-256 blobs (`reference_count`) and shards directories (`ab/cd/<sha256>`) across $256 \times 256$ buckets to avoid single-folder OS slowdowns. |
+| **6. Streaming I/O (`mark`/`reset` & `ResourceRegion`)** | `MimeTypeDetector.java` + `ShareController.java` | Inspects magic bytes in an **8 KB** window and streams `audio/*`/`video/*` in **1 MB** `206 Partial Content` slices so JVM heap stays flat under concurrency. |
+| **7. Servlet Filter Chain & AOP Proxies** | `SecurityConfig.java`, `RateLimitFilter.java`, `@EnableAsync` | Runs JWT auth $\rightarrow$ rate limit *before* MVC controllers, and uses Spring AOP proxies to run `AuditService` on background threads. |
+| **8. Versioned Schema Evolution & Partial Indexes** | `V1__initial_schema.sql`, `V2__add_share_expiry.sql` | Flyway tracks checksums; `V2` adds a PostgreSQL partial index (`WHERE expires_at IS NOT NULL`) to keep index size tiny. |
+
+### Part 2: Missing Backend Concepts (Now Tracked in `IDEA.md`!)
+1. **Distributed Metadata Caching (`@Cacheable` / Redis Cache-Aside + `@CacheEvict`)** $\rightarrow$ **`IDEA #17`** *(cache hot user profiles, quotas, and `AdminService` stats across multiple app instances with TTL eviction).*
+2. **HTTP Conditional Caching (`ETag` + `304 Not Modified` + `immutable`)** $\rightarrow$ **`IDEA #27`** *(newly added!)*
+3. **CAS Concurrency Race Handling & `Idempotency-Key` Retries** $\rightarrow$ **`IDEA #28`** *(newly added!)*
+4. **Automated Testing Pyramid (`JUnit 5`, `Mockito`, `Testcontainers`) & CI/CD** $\rightarrow$ **`IDEA #20`**
+5. **Transactional Outbox / Message Queues / Dead-Letter Queues** $\rightarrow$ **`IDEA #7` & `IDEA #16`**
+
+---
+
+Q-13: Do I already have Redis in this project, or is it something we will add later?
+
+- **Not yet in the running project**: Right now, [docker-compose.yml](file:///home/rzn/Projects/filevault_java/docker-compose.yml) only runs `postgres:16-alpine`, and `RateLimitService.java` uses an in-memory `ConcurrentHashMap<String, Bucket>`.
+- **Yes, it's planned for implementation in `IDEA.md`**:
+  - **`IDEA #17`**: Add Redis (`redis:7-alpine` in `docker-compose.yml` + `spring-boot-starter-data-redis`) for **Distributed Metadata Caching (`@Cacheable` / `@CacheEvict`)** and **Distributed Bucket4j Rate Limiting**.
+  - **`IDEA #10`**: JWT Blacklist / Refresh Token storage in Redis.
+  - **`IDEA #7`**: Optional Redis Streams async worker queue.
+
+---
+
+Q-14: Why do we put `Idempotency-Key` on `POST /upload` and NOT on `DELETE /files/{id}`? Can a retry delete two files? And what happens during simultaneous `DELETE` requests on the same file or shared CAS blob?
+
+### 1. Why `Idempotency-Key` Is for `POST`, Not `DELETE`
+- **`POST /api/v1/files/upload` is NOT naturally idempotent**: Every `POST` generates a brand-new `UUID` and charges quota again—so retrying a dropped `POST` without `Idempotency-Key` would create a second file or fail with `409`.
+- **`DELETE /api/v1/files/{id}` IS naturally idempotent by UUID**: The URL targets **one exact UUID** (`{id}`), never a filename. Even if a client retries `DELETE /files/74e00e42-...` 10 times, it can **never** delete a second file!
+
+### 2. What Happens on Two Simultaneous `DELETE` Requests on the **Same** `fileId`?
+Suppose Thread 1 and Thread 2 both call `DELETE /api/v1/files/74e00e42-...` at the exact same millisecond:
+1. Thread 1 runs `userFileRepository.delete(userFile); userFileRepository.flush();`, refunds quota once, decrements `reference_count`, and commits.
+2. Thread 2 runs `userFileRepository.delete(userFile); userFileRepository.flush();` $\rightarrow$ PostgreSQL executes `DELETE FROM user_files WHERE id = ?` and returns **`0` rows affected**!
+3. Hibernate immediately throws **`StaleObjectStateException` / `OptimisticLockingFailureException`**, rolling back Thread 2's transaction cleanly so **quota is NOT double-refunded** and **`reference_count` is NOT double-decremented**! *(Even better: you can catch `ObjectOptimisticLockingFailureException` in `GlobalExceptionHandler` to return a clean `404`/`409` instead of `500`.)*
+
+### 3. What Happens on Two Simultaneous `DELETE`s of **Different** Users' Copies Sharing One CAS Blob?
+Suppose Alice deletes `A` and Bob deletes `B` (both pointing to `content_id = X` with `reference_count = 2`) at the exact same millisecond:
+- `findByIdForUpdate(contentId)` issues **`SELECT ... FROM file_contents WHERE id = ? FOR UPDATE`**.
+- PostgreSQL **serializes** Alice and Bob on that single `file_contents` row:
+  - Alice decrements `2 -> 1` and commits.
+  - Bob wakes up, reads the committed `1`, decrements `1 -> 0`, and unlinks the physical file once—**zero race conditions!**
+
+---
+
 Q-9: Give me a simple, non-technical big-picture summary of what I am actually building in Idea #12 before diving into the tech details.
 
 ### The 2 Things You Are Building (Product View)

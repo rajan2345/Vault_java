@@ -33,6 +33,8 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 import org.springframework.web.multipart.MultipartFile;
 import com.filevault.modules.audit.service.AuditService;
+import com.filevault.modules.file.entity.IdempotencyKey;
+import com.filevault.modules.file.repository.IdempotencyKeyRepository;
 
 import java.io.BufferedInputStream;
 import java.io.IOException;
@@ -84,6 +86,12 @@ public class FileService {
     private final AuditService auditService;
 
     /**
+     * Repository for storing and looking up per-user upload Idempotency-Key
+     * records.
+     */
+    private final IdempotencyKeyRepository idempotencyKeyRepository;
+
+    /**
      * Immutable data carrier bundling file metadata and its streamable
      * {@link Resource} for downloads.
      *
@@ -105,6 +113,14 @@ public class FileService {
     }
 
     /**
+     * Convenience overload for uploading without an {@code Idempotency-Key} header.
+     */
+    @Transactional
+    public UploadResponse uploadFile(String username, MultipartFile file, UUID folderId) {
+        return uploadFile(username, file, folderId, null);
+    }
+
+    /**
      * Uploads a file to the user's vault with quota validation, magic-byte MIME
      * inspection,
      * and Content-Addressable Storage (CAS) deduplication.
@@ -117,7 +133,7 @@ public class FileService {
      *         savings
      */
     @Transactional
-    public UploadResponse uploadFile(String username, MultipartFile file, UUID folderId) {
+    public UploadResponse uploadFile(String username, MultipartFile file, UUID folderId, String idempotencyKey) {
         if (file == null || file.isEmpty()) {
             throw new InvalidFileException("Cannot upload an empty file");
         }
@@ -130,6 +146,21 @@ public class FileService {
         }
 
         User user = getUserByUsername(username);
+
+        // 0. Check Idempotency-Key first so network retries return the original
+        // response safely
+        String normalizedKey = StringUtils.hasText(idempotencyKey) ? idempotencyKey.trim() : null;
+        if (normalizedKey != null) {
+            Optional<IdempotencyKey> existingKey = idempotencyKeyRepository.findByUserIdAndIdempotencyKey(user.getId(),
+                    normalizedKey);
+            if (existingKey.isPresent()) {
+                IdempotencyKey keyRecord = existingKey.get();
+                log.info("Idempotency-Key hit '{}' for user '{}' -- returning original file {}", normalizedKey,
+                        username, keyRecord.getFile().getId());
+                return UploadResponse.of(keyRecord.getFile(), keyRecord.isDeduplicated());
+            }
+        }
+
         long fileSize = file.getSize();
 
         // 1. Enforce storage quota before reading or writing file bytes
@@ -160,38 +191,60 @@ public class FileService {
             throw new InvalidFileException("Failed to read uploaded file stream");
         }
 
-        // 4. Perform CAS deduplication lookup by SHA-256 hash
-        Optional<FileContent> existingContent = fileContentRepository.findBySha256Hash(sha256Hash);
-        boolean deduplicated;
-        FileContent content;
+        // // 4. Perform CAS deduplication lookup by SHA-256 hash
+        // Optional<FileContent> existingContent =
+        // fileContentRepository.findBySha256Hash(sha256Hash);
+        // boolean deduplicated;
+        // FileContent content;
 
-        if (existingContent.isPresent()) {
-            // Duplicate content found: increment reference count, skip disk write!
-            deduplicated = true;
-            content = existingContent.get();
-            content.incrementRefCount();
-            content = fileContentRepository.save(content);
-            log.info("CAS deduplication hit for hash {} (refCount={}) — 0 bytes written to disk",
-                    sha256Hash, content.getReferenceCount());
-        } else {
-            // Unique content: persist physical blob via StorageService and record
-            // FileContent
-            deduplicated = false;
-            String storagePath;
+        // if (existingContent.isPresent()) {
+        // // Duplicate content found: increment reference count, skip disk write!
+        // deduplicated = true;
+        // content = existingContent.get();
+        // content.incrementRefCount();
+        // content = fileContentRepository.save(content);
+        // log.info("CAS deduplication hit for hash {} (refCount={}) — 0 bytes written
+        // to disk",
+        // sha256Hash, content.getReferenceCount());
+        // } else {
+        // // Unique content: persist physical blob via StorageService and record
+        // // FileContent
+        // deduplicated = false;
+        // String storagePath;
+        // try (InputStream storeStream = file.getInputStream()) {
+        // storagePath = storageService.store(storeStream, sha256Hash);
+        // } catch (IOException e) {
+        // throw new AppException("Failed to read file stream for storage",
+        // HttpStatus.INTERNAL_SERVER_ERROR);
+        // }
+
+        // content = FileContent.builder()
+        // .sha256Hash(sha256Hash)
+        // .fileSizeBytes(fileSize)
+        // .storagePath(storagePath)
+        // .referenceCount(1)
+        // .build();
+        // content = fileContentRepository.save(content);
+        // }
+
+        // 4. Atomic PostgreSQL UPSERT(eliminates concurrent insert crashes & lost
+        // updates)
+        String exprectedStoragePath = sha256Hash.substring(0, 2) + "/" + sha256Hash.substring(2, 4) + "/" + sha256Hash;
+        Integer refCount = fileContentRepository.upsertAndReturnRefCount(UUID.randomUUID(), sha256Hash, fileSize,
+                exprectedStoragePath);
+        boolean deduplicated = refCount != null && refCount > 1;
+
+        if (!deduplicated) {
             try (InputStream storeStream = file.getInputStream()) {
-                storagePath = storageService.store(storeStream, sha256Hash);
+                storageService.store(storeStream, sha256Hash);
             } catch (IOException e) {
                 throw new AppException("Failed to read file stream for storage", HttpStatus.INTERNAL_SERVER_ERROR);
             }
-
-            content = FileContent.builder()
-                    .sha256Hash(sha256Hash)
-                    .fileSizeBytes(fileSize)
-                    .storagePath(storagePath)
-                    .referenceCount(1)
-                    .build();
-            content = fileContentRepository.save(content);
+        } else {
+            log.info("CAS deduplication hit for hash {} (refCount={})-0 bytes written to disk", sha256Hash, refCount);
         }
+        FileContent content = fileContentRepository.findBySha256Hash(sha256Hash).orElseThrow(
+                () -> new AppException("Failed to load CAS content after upsert", HttpStatus.INTERNAL_SERVER_ERROR));
 
         // 5. Persist logical UserFile record and update user's consumed quota
         UserFile userFile = UserFile.builder()
@@ -209,6 +262,16 @@ public class FileService {
         UserFile savedFile = userFileRepository.save(userFile);
         user.setUsedStorageBytes(user.getUsedStorageBytes() + fileSize);
         userRepository.save(user);
+
+        // 6. Save Idempotency-Key inside the same transaction if provided
+        if (normalizedKey != null) {
+            idempotencyKeyRepository.save(IdempotencyKey.builder()
+                    .user(user)
+                    .idempotencyKey(normalizedKey)
+                    .file(savedFile)
+                    .deduplicated(deduplicated)
+                    .build());
+        }
 
         log.info("User '{}' uploaded '{}' ({} bytes, deduplicated={})",
                 username, filename, fileSize, deduplicated);
@@ -323,7 +386,9 @@ public class FileService {
         UserFile userFile = userFileRepository.findByIdAndUserId(fileId, user.getId())
                 .orElseThrow(() -> new ResourceNotFoundException("File not found with id: " + fileId));
 
-        FileContent content = userFile.getContent();
+        UUID contentId = userFile.getContent().getId();
+        FileContent content = fileContentRepository.findByIdForUpdate(contentId)
+                .orElseThrow(() -> new ResourceNotFoundException("File content not found: " + contentId));
         long fileSize = userFile.getFileSizeBytes();
 
         String deletedFilename = userFile.getFilename();

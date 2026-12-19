@@ -36,6 +36,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.bind.annotation.RequestHeader;
 
 import java.util.List;
 import java.util.UUID;
@@ -82,14 +83,15 @@ public class FileController {
      *         metrics
      */
     @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    @Operation(summary = "Upload a file", description = "Uploads a file with magic-byte MIME verification, quota check, and SHA-256 CAS deduplication.")
+    @Operation(summary = "Upload a file", description = "Uploads a file with optional Idempotency-Key retry protection, magic-byte MIME verification, quota check, and SHA-256 CAS deduplication.")
     public ResponseEntity<ApiResponse<UploadResponse>> uploadFile(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "folderId", required = false) UUID folderId,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             Authentication authentication) {
-        log.info("HTTP POST /api/v1/files/upload by user '{}' (filename='{}')",
-                authentication.getName(), file.getOriginalFilename());
-        UploadResponse response = fileService.uploadFile(authentication.getName(), file, folderId);
+        log.info("HTTP POST /api/v1/files/upload by user '{}' (filename='{}', idempotencyKey ={})",
+                authentication.getName(), file.getOriginalFilename(), idempotencyKey);
+        UploadResponse response = fileService.uploadFile(authentication.getName(), file, folderId, idempotencyKey);
         return ResponseEntity
                 .status(HttpStatus.CREATED)
                 .body(ApiResponse.success(response, "File uploaded successfully"));

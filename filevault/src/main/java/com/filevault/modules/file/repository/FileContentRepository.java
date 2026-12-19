@@ -4,6 +4,9 @@ import com.filevault.modules.file.entity.FileContent;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.stereotype.Repository;
+import jakarta.persistence.LockModeType;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.repository.query.Param;
 
 import java.util.List;
 import java.util.Optional;
@@ -83,4 +86,48 @@ public interface FileContentRepository extends JpaRepository<FileContent, UUID> 
      */
     @Query("SELECT COALESCE(SUM(fc.fileSizeBytes), 0L) FROM FileContent fc")
     Long getTotalPhysicalStorageBytes();
+
+    /**
+     * Atomically inserts a new CAS physical blob ({@code reference_count = 1}) or
+     * increments {@code reference_count} by 1 if {@code sha256Hash} already exists.
+     *
+     * <p>
+     * Uses PostgreSQL's native {@code ON CONFLICT ... DO UPDATE ... RETURNING}
+     * to eliminate simultaneous-upload {@code DataIntegrityViolationException}
+     * races
+     * and Java read-modify-write lost updates across multiple app instances.
+     *
+     * @param id            UUID to assign if inserting a brand-new row
+     * @param sha256Hash    the 64-character hexadecimal SHA-256 digest
+     * @param fileSizeBytes physical size of the blob in bytes
+     * @param storagePath   sharded relative storage path (e.g.
+     *                      {@code ab/cd/abcdef...})
+     * @return resulting {@code reference_count} ({@code 1} = new insert, {@code >1}
+     *         = CAS hit)
+     */
+    @Query(value = """
+            INSERT INTO file_contents (id, sha256_hash, file_size_bytes, storage_path, reference_count, created_at)
+            VALUES (:id, :sha256Hash, :fileSizeBytes, :storagePath, 1, CURRENT_TIMESTAMP)
+            ON CONFLICT (sha256_hash)
+            DO UPDATE SET reference_count = file_contents.reference_count + 1
+            RETURNING reference_count
+            """, nativeQuery = true)
+    Integer upsertAndReturnRefCount(
+            @Param("id") UUID id,
+            @Param("sha256Hash") String sha256Hash,
+            @Param("fileSizeBytes") long fileSizeBytes,
+            @Param("storagePath") String storagePath);
+
+    /**
+     * Loads a {@link FileContent} row with a PostgreSQL
+     * {@code SELECT ... FOR UPDATE}
+     * pessimistic write lock so concurrent deletions and uploads on the same hash
+     * are serialized safely until the transaction commits.
+     *
+     * @param id UUID of the {@link FileContent} row to lock
+     * @return locked {@link FileContent} if present
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT fc FROM FileContent fc WHERE fc.id = :id")
+    Optional<FileContent> findByIdForUpdate(@Param("id") UUID id);
 }

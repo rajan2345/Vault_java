@@ -259,3 +259,157 @@ Because `@Async` runs on a **separate background thread** *after* the main HTTP 
 ### 2. Why `@PageableDefault(size = 20, sort = "timestamp", direction = Sort.Direction.DESC)`?
 - Never return an unbounded `List<AuditLog>`! If `audit_logs` grows to 5 million rows, `SELECT * FROM audit_logs` would crash the server with `OutOfMemoryError`.
 - `Pageable` enforces `LIMIT 20 OFFSET ...` inside PostgreSQL, sorted newest-first!
+
+---
+
+## Idea #28 — File 1: `V3__add_idempotency_keys.sql` (Flyway Migration for Retry-Safe Uploads)
+
+### 1. Core Concept & Real-World Analogy
+Think of **`idempotency_keys`** like a **coat-check ticket ledger**:
+- Every time a client uploads a file with an `Idempotency-Key: <uuid>` header, we record `(user_id, idempotency_key) -> file_id` in PostgreSQL inside the **exact same transaction** as the upload.
+- If the network drops and the phone retries with the same `Idempotency-Key`, we look it up and return the original `UploadResponse` without creating a second file or double-charging quota!
+
+### 2. Why Every Column & Constraint Matters
+| SQL Line | Meaning & Purpose |
+| :--- | :--- |
+| `user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE` | Ties the key to a specific user; deleting the user cleans up their keys. |
+| `file_id UUID NOT NULL REFERENCES user_files(id) ON DELETE CASCADE` | Points directly to the created `UserFile`. If the user later deletes that file, `ON DELETE CASCADE` removes the idempotency record cleanly so they can reuse or clean up freely. |
+| `deduplicated BOOLEAN NOT NULL` | Remembers whether the original upload was a CAS deduplication hit, so retries return the **exact same** `UploadResponse`. |
+| `CONSTRAINT uq_idempotency_user_key UNIQUE (user_id, idempotency_key)` | **Critical concurrency guard!** Even if two identical retry requests arrive at the exact same millisecond, PostgreSQL enforces uniqueness per user and prevents double uploads. |
+
+---
+
+## Idea #28 — File 2: `IdempotencyKey.java` & `IdempotencyKeyRepository.java`
+
+### 1. What These Two Files Do as a Whole (The Big Picture)
+In `V3__add_idempotency_keys.sql`, we created the **`idempotency_keys` table** inside PostgreSQL.  
+Remember: **PostgreSQL only speaks SQL, and Java only speaks Objects.**  
+These two files are the bridge between your Java code (`FileService`) and that PostgreSQL table:
+
+1. **`IdempotencyKey.java` (The Data Blueprint / `@Entity`)**:  
+   Represents **one row** of the `idempotency_keys` table as a Java object. Every time Alice uploads a file with `Idempotency-Key: abc-123`, Java creates one `IdempotencyKey` object and saves it as a row in PostgreSQL.
+2. **`IdempotencyKeyRepository.java` (The Database Messenger / `JpaRepository`)**:  
+   Is the **search & save interface** that lets `FileService` ask PostgreSQL: *"Has Alice already sent key `abc-123`?"*—without writing any SQL or JDBC boilerplate yourself!
+
+### 2. Real-World Analogy (The Coat-Check Claim Ticket)
+Imagine checking your bag at a hotel:
+- **`IdempotencyKey` (The Claim Ticket)**: A paper card with 4 fields written on it:
+  - Who checked it in (`user`)
+  - Ticket number (`idempotencyKey`, e.g., `"upload-991"`)
+  - Which locker holds the bag (`file`)
+  - Whether it was deduplicated (`deduplicated`)
+- **`IdempotencyKeyRepository` (The Desk Clerk)**: Looks up ticket `"upload-991"` under your name (`findByUserIdAndIdempotencyKey`). If found, the clerk hands back your exact original receipt instead of charging you for a second locker!
+
+```text
+FileService receives upload + Idempotency-Key: "abc-123"
+        │
+        ▼
+IdempotencyKeyRepository.findByUserIdAndIdempotencyKey(userId, "abc-123")
+  │   (Spring Data JPA translates method name -> SELECT * FROM idempotency_keys WHERE user_id=? AND idempotency_key=?)
+  ├── Optional.isPresent() ──► Reads existing IdempotencyKey.getFile() & .isDeduplicated()
+  │                            Returns original UploadResponse (0 disk writes, 0 extra quota!)
+  └── Optional.isEmpty()   ──► Saves file normally, then builds new IdempotencyKey(...)
+                               and calls idempotencyKeyRepository.save(key)
+```
+
+---
+
+### 3. Line-by-Line & Annotation Breakdown of `IdempotencyKey.java`
+
+| Annotation / Field | What It Is & Why It Is Written That Way |
+| :--- | :--- |
+| **`@Entity`** | Tells Hibernate: *"This Java class is NOT just a plain POJO—it maps directly to a database table."* |
+| **`@Table(name = "idempotency_keys", uniqueConstraints = ...)`** | Links this class to the exact `idempotency_keys` table created in `V3`. The `@UniqueConstraint` mirrors PostgreSQL's `UNIQUE (user_id, idempotency_key)` constraint so JPA metadata matches the SQL schema 1-to-1. |
+| **`@Getter`, `@Setter`, `@NoArgsConstructor`, `@AllArgsConstructor`, `@Builder`** | **Lombok annotations**: Generate getters/setters, an empty constructor (**required by JPA/Hibernate** to instantiate objects via reflection when reading rows from PostgreSQL!), an all-args constructor, and `.builder()` syntax at compile time. |
+| **`@Id` + `@GeneratedValue(strategy = GenerationType.UUID)`** | Marks `id` as the Primary Key and tells Hibernate to auto-generate a random UUID in Java before `INSERT`. `updatable = false` guarantees the primary key can never be overwritten. |
+| **`@ManyToOne(fetch = FetchType.LAZY)` (`user` and `file`)** | Many `IdempotencyKey` rows can belong to one `User` (or one `UserFile`). **`LAZY`** is crucial: when Hibernate loads an `IdempotencyKey` row, it does **not** immediately run extra `SELECT` queries for `users` and `user_files` unless your code actually calls `.getFile()` or `.getUser()` (**avoids wasted DB queries / N+1 overhead!**). |
+| **`@JoinColumn(name = "user_id", nullable = false)`** | Tells Hibernate which foreign-key column in `idempotency_keys` holds the link to `users.id` (and `file_id` for `user_files.id`). |
+| **`@Column(name = "idempotency_key", nullable = false, length = 128)`** | Maps `idempotencyKey` (camelCase in Java) to `idempotency_key` (snake_case in PostgreSQL), disallowing `NULL` and matching `VARCHAR(128)`. |
+| **`private boolean deduplicated;`** | Stores `true` or `false` from the original upload. Why? If Alice's first upload was deduplicated (`bytesSaved = 5MB`), and her phone retries due to Wi-Fi drop, returning `UploadResponse.of(file, key.isDeduplicated())` preserves the exact original response! |
+| **`@CreationTimestamp`** | Tells Hibernate to automatically stamp `createdAt = Instant.now()` when the row is first inserted (`updatable = false` keeps it immutable). |
+
+---
+
+### 4. Line-by-Line Breakdown of `IdempotencyKeyRepository.java`
+
+| Element | What It Is & How Spring Boot Processes It Under the Hood |
+| :--- | :--- |
+| **`@Repository`** | Marks this interface as a Spring Data persistence bean (and enables automatic translation of low-level SQL exceptions into Spring's `DataAccessException` hierarchy). |
+| **`extends JpaRepository<IdempotencyKey, UUID>`** | Gives you `save()`, `findById()`, `delete()`, `count()`, etc. **for free**! The two generic types mean: `<EntityClass, PrimaryKeyType>`. |
+| **`Optional<IdempotencyKey> findByUserIdAndIdempotencyKey(UUID userId, String idempotencyKey);`** | **Spring Data JPA Derived Query**: You write **zero SQL**! At startup, Spring parses the method name (`findBy` + `User.id` + `And` + `IdempotencyKey`) and automatically generates:<br>`SELECT * FROM idempotency_keys WHERE user_id = ? AND idempotency_key = ?`<br>Returning **`Optional<IdempotencyKey>`** forces the caller (`FileService`) to safely handle the "not found" case (`Optional.empty()`) without risking a `NullPointerException`. |
+
+---
+
+## Idea #28 — File 3: `FileContentRepository.java` (Atomic `UPSERT` + Pessimistic Row Lock)
+
+### 1. What This File Does as a Whole (The Big Picture)
+Previously, `FileContentRepository` only had simple read methods (`findBySha256Hash`, `existsBySha256Hash`). Those worked fine when 1 user uploaded at a time—**but** broke under concurrency when two users uploaded or deleted the **same** file hash simultaneously.
+
+In File 3, we add **two concurrency-safe PostgreSQL operations** directly to `FileContentRepository`:
+1. **`upsertAndReturnRefCount(...)`**: Atomically inserts a new physical blob (`reference_count = 1`) **OR** increments `reference_count + 1` if another thread beat us to it—all in **one single PostgreSQL SQL command**!
+2. **`findByIdForUpdate(...)`**: Locks a specific `file_contents` row with `SELECT ... FOR UPDATE` (`PESSIMISTIC_WRITE`) during file deletion so a concurrent upload can never race with `reference_count == 0` physical deletion!
+
+### 2. Real-World Analogy (Single-Line Turnstile vs. Paper Count)
+- **Old Way (`findBySha256Hash` + `save`)**: Two ticket checkers count people entering a stadium on separate clipboards—both see `1`, both add `1`, and both write `2` (Lost Update!).
+- **New Way (`upsertAndReturnRefCount`)**: One **mechanical turnstile** inside PostgreSQL that clicks `+1` for every person and immediately tells you what number you got (`1` = you're the first person; `2+` = someone was already here!).
+- **`findByIdForUpdate` (`FOR UPDATE`)**: Putting a temporary **"LOCKED — DO NOT ENTER"** sign on that single turnstile while checking if the stadium is empty (`reference_count == 0`) before turning off the lights (`storageService.delete`).
+
+```text
+Two threads upload the EXACT same new file at millisecond T=0:
+  Thread A -> upsertAndReturnRefCount(...) -> PostgreSQL inserts row, returns 1  (deduplicated = false)
+  Thread B -> upsertAndReturnRefCount(...) -> PostgreSQL hits ON CONFLICT,
+                                              atomically runs reference_count + 1, returns 2 (deduplicated = true!)
+Result: ZERO crashes, ZERO lost updates, exact refCount = 2!
+```
+
+### 3. Detailed Line-by-Line & Annotation Breakdown
+
+| Element / SQL Clause | What It Is & How Spring Boot / PostgreSQL Processes It |
+| :--- | :--- |
+| **`nativeQuery = true`** | Tells Spring Data JPA: *"Do NOT parse this as JPQL (Java entity names); send this exact raw PostgreSQL SQL straight to PostgreSQL!"* Why? Because **`ON CONFLICT ... DO UPDATE ... RETURNING`** is a PostgreSQL-specific feature that standard JPQL does not support. |
+| **Java Text Block `""" ... """`** | Modern Java multi-line string syntax—keeps complex SQL clean and readable without `+` concatenation or `\n` escapes. |
+| **`ON CONFLICT (sha256_hash) DO UPDATE SET reference_count = file_contents.reference_count + 1`** | If `sha256_hash` is **new**, PostgreSQL inserts `reference_count = 1`. If another thread *already* inserted it (even 1 microsecond earlier!), PostgreSQL catches the unique index conflict, waits for that row lock, and atomically executes `+ 1` on the latest committed value! |
+| **`RETURNING reference_count`** | PostgreSQL returns the **resulting** `reference_count` (`Integer`) from that same SQL statement! Notice that because it returns a row, we don't need `@Modifying`—and `FileService` immediately knows `deduplicated = (refCount > 1)`! |
+| **`@Param("id")`**, **`@Param("sha256Hash")`**, etc. | Binds each Java method parameter to the matching `:name` placeholder in the SQL/JPQL query safely (preventing SQL injection). |
+| **`@Lock(LockModeType.PESSIMISTIC_WRITE)`** | Tells Hibernate to append **`FOR UPDATE`** to the generated SQL (`SELECT ... FROM file_contents WHERE id = ? FOR UPDATE`). PostgreSQL locks *only that one row* until `@Transactional` commits or rolls back—blocking other threads touching the **same** blob while leaving all **other** files 100% unblocked! |
+
+---
+
+## Idea #28 — File 4: `FileService.java` (Idempotent Retries + Race-Free Atomic CAS Upload & Locked Delete)
+
+### 1. What This File Change Does as a Whole (The Big Picture)
+`FileService.java` is the **brain** of our file vault. Before this change, `uploadFile` and `deleteFile` worked only when requests arrived one at a time. Now `FileService` handles **two real-world distributed systems problems** cleanly:
+1. **Network Retry Safety (`Idempotency-Key`)**: If a client retries an upload with the same `Idempotency-Key`, `FileService` detects it immediately and returns the **original** `UploadResponse` without re-hashing, re-writing, or double-charging quota.
+2. **Concurrent Upload & Delete Safety**: Replaces the racy Java `findBySha256Hash` + `if/else` + `incrementRefCount()` with PostgreSQL's atomic **`upsertAndReturnRefCount(...)`** on upload, and locks `FileContent` via **`findByIdForUpdate(...)`** (`SELECT ... FOR UPDATE`) during `deleteFile(...)`.
+
+### 2. Why Calling `upsertAndReturnRefCount(...)` BEFORE `storageService.store(...)` Is Genius
+```text
+Thread A & Thread B both upload brand-new invoice.pdf at T=0:
+
+  Thread A calls upsertAndReturnRefCount(...)
+    ├── PostgreSQL acquires index lock on sha256_hash
+    ├── Inserts row (refCount = 1), returns 1 -> deduplicated = false
+    └── Writes bytes to disk via storageService.store(...) -> commits!
+
+  Thread B calls upsertAndReturnRefCount(...) at the exact same millisecond:
+    ├── PostgreSQL sees Thread A's uncommitted insert on sha256_hash
+    ├── PAUSES Thread B briefly until Thread A commits!
+    ├── Thread A commits -> Thread B runs DO UPDATE (refCount = 2), returns 2 -> deduplicated = true
+    └── Thread B skips disk write completely (blob is ALREADY safely on disk!)
+```
+- Notice: **If `storageService.store(...)` fails with an exception**, `@Transactional` automatically rolls back Thread A's `INSERT`!
+- Notice also: keeping the 3-arg `uploadFile(username, file, folderId)` delegating to the 4-arg `uploadFile(..., null)` keeps **100% backward compatibility**!
+
+### 3. Why `findByIdForUpdate(contentId)` Inside `deleteFile(...)`
+Calling `fileContentRepository.findByIdForUpdate(contentId)` issues `SELECT ... FROM file_contents WHERE id = ? FOR UPDATE`, locking that single `file_contents` row until `deleteFile(...)` commits. That guarantees a concurrent upload cannot increment `reference_count` at the exact same moment `deleteFile(...)` sees `reference_count == 0` and unlinks the physical file from disk!
+
+---
+
+## Idea #28 — File 5: `FileController.java` (`@RequestHeader(value = "Idempotency-Key", required = false)`)
+
+### 1. Core Concept
+The controller is the **HTTP Entry Door**. Adding `@RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey` to `uploadFile(...)` lets clients optionally attach a retry key in the HTTP header without breaking any existing callers (because `required = false` defaults to `null` when omitted!).
+
+### 2. Why Put `Idempotency-Key` in an HTTP Header Instead of the Multipart Body?
+1. **Standard REST Convention** (used by Stripe, PayPal, and AWS): Request payloads describe *what* you are uploading; HTTP headers carry *transport/retry metadata*!
+2. **Easy Proxy/Gateway Inspection**: API gateways and filters can inspect `Idempotency-Key` without parsing a 50 MB multipart file stream.

@@ -51,13 +51,15 @@
 
 ## 4. 🚦 Current Resume Position
 
-- **Active Feature**: **Idea #12 — Expiring Share Links + Live `@EnableAsync` Audit Trail** ([IDEA.md](file:///home/rzn/Projects/filevault_java/IDEA.md)).
+- **Active Feature**: Next in Recommended SDE-1 Order: **Idea #17 — Redis Distributed Caching (`@Cacheable` / `@CacheEvict`) & Distributed Bucket4j Rate Limiting** ([IDEA.md](file:///home/rzn/Projects/filevault_java/IDEA.md)).
 - **Completed**:
   - Phases 1–7 MVP
-  - **Idea #1 — View-Only Multi-Media Content Previewer** (`ShareService`, `ShareController`, `SecurityConfig`, `RateLimitFilter`, `static/viewer.html`). Verified via `curl -I` & `DEMO_GUIDE.md` Demo 9. `interview-prep/` updated with `C06`, `B6`, `Q8–Q11`.
-  - **Idea #12 Phase A** — Persisted in [DESIGN_1.md](file:///home/rzn/Projects/filevault_java/DESIGN_1.md) & [TECH_STACK.md](file:///home/rzn/Projects/filevault_java/TECH_STACK.md).
-- **Next Immediate Step**: **Idea #12 Phase B — File 6 (Final File): `AdminController.java`** (`GET /api/v1/admin/audit-logs`), after user adds `auditService.logEvent(...)` at line 353 of `FileService.java`.
-  - **Completed in Idea #12**: `V2__add_share_expiry.sql`, `FileShare.java`, `ShareRequest.java`, `FilevaultApplication.java`, `ShareService.java`, `FileService.java` (almost done)
-  - **Remaining in Idea #12**:
-    1. `AdminController.java` (`GET /api/v1/admin/audit-logs`)
-    2. Phase C verification + `IDEA.md` (`[x]`) + `DEMO_GUIDE.md` + SDE-1 Interview Grill.
+  - **Idea #1 — View-Only Multi-Media Content Previewer** (`C06`, `B6`, `Q8–Q11` in `interview-prep/`).
+  - **Idea #12 — Expiring Share Links & Live `@EnableAsync` Audit Trail** (`V2__add_share_expiry.sql`, `FileShare`, `ShareRequest`, `@EnableAsync`, `ShareService`, `FileService`, `AdminController`).
+  - **Idea #28 — CAS Concurrency Race Protection & `Idempotency-Key`** (`V3__add_idempotency_keys.sql`, `IdempotencyKey`, `IdempotencyKeyRepository`, `FileContentRepository` atomic `UPSERT` + `PESSIMISTIC_WRITE`, `FileService`, `FileController`). Verified via Flyway `V3`, `curl`, and `psql`.
+- **Next Immediate Step**: Start **Phase A** of **Idea #17** (Redis Distributed Caching + Distributed Rate Limiting).
+  - **Remaining files in Idea #28**:
+    1. `V3__add_idempotency_keys.sql`
+    2. `IdempotencyKey.java` + `IdempotencyKeyRepository.java`
+    3. `FileContentRepository.java` (atomic PostgreSQL `UPSERT` + `PESSIMISTIC_WRITE` finder)
+    4. `FileService.java` + `FileController.java` (`Idempotency-Key` header + atomic CAS upsert/delete)
