@@ -12,8 +12,8 @@
 | **#12** | Expiring Share Links (`V2` Migration + `410 Gone`) & Live `@EnableAsync` Audit Trail *(Part 1)* | **[x] Done** *(2026-12-16)* |
 | **#28** | CAS Upload Concurrency Race Protection & `Idempotency-Key` | **[x] Done** *(2026-12-19)* |
 | **#17** | Redis Distributed Caching (`@Cacheable`/`@CacheEvict`) & Distributed Rate Limiting | **[x] Done** *(2026-12-22)* |
-| **#27** | HTTP Conditional Caching (`ETag` + `304 Not Modified` + `immutable`) | [ ] Next (#1 in SDE-1 Order) |
-| **#20** | Enterprise Testing Pyramid (`JUnit 5` + `Mockito` + `Testcontainers`) & CI/CD | [ ] Next (#4 in SDE-1 Order) |
+| **#27** | HTTP Conditional Caching (`ETag` + `304 Not Modified` + `immutable`) | **[x] Done** *(2026-12-22)* |
+| **#20** | Enterprise Testing Pyramid (`JUnit 5` + `Mockito` + `Testcontainers`) & CI/CD | [ ] Next (#1 in SDE-1 Order) |
 | **#3** | Cloud Object Storage (AWS S3 / MinIO) + Presigned URLs | [ ] Planned (#5 in SDE-1 Order) |
 | **#6** | Soft Delete, Trash Bin & `@Scheduled` Background Garbage Collector | [ ] Planned (#6 in SDE-1 Order) |
 | **#10** | Refresh Tokens, Redis JWT Blacklist, 2FA/TOTP & OAuth2 Login | [ ] Planned (#7 in SDE-1 Order) |
@@ -330,9 +330,9 @@ Validate that the Secure File Vault can sustain high concurrency and **1,000,000
 
 ## Tier 7: Core Backend Engineering Gaps (Caching, HTTP & Concurrency)
 
-### 💡 Idea #27: HTTP Conditional Caching (`ETag` + `304 Not Modified` + Immutable CDN Cache)
-- **The Feature**: On `GET /api/v1/shares/public/{fileId}/download`, emit `ETag: "<sha256_hash>"` and `Cache-Control: public, max-age=31536000, immutable`. If the client sends `If-None-Match: "<sha256_hash>"`, short-circuit with **`304 Not Modified`** and zero disk/network transfer!
-- **What It Teaches**: Browser/CDN conditional caching (`ETag` vs `Last-Modified`), why CAS hashes make `immutable` caching 100% safe without stale-cache bugs.
+### [x] 💡 Idea #27: HTTP Conditional Caching (`ETag` + `304 Not Modified` + Immutable CDN Cache) *(Completed 2026-12-22)*
+- **Completed**:
+  - Updated `ShareController.downloadPublicFile(...)` to emit `ETag: "<sha256_hash>"` and `Cache-Control: max-age=31536000, public, immutable`, and short-circuit matching `If-None-Match` requests via `ServletWebRequest.checkNotModified(...)` with HTTP `304 Not Modified`.
 
 ### [x] 💡 Idea #28: CAS Upload Concurrency Race Protection & `Idempotency-Key` Support *(Completed 2026-12-19)*
 - **Completed**:

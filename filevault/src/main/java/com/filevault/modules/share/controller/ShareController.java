@@ -32,9 +32,12 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.core.io.support.ResourceRegion;
 import org.springframework.http.HttpRange;
 import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.http.CacheControl;
+import org.springframework.web.context.request.ServletWebRequest;
 
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 /**
  * REST controller exposing file sharing, access-control, and public download
@@ -203,17 +206,58 @@ public class ShareController {
 
     /**
      * Publicly downloads a file marked {@link FileVisibility#PUBLIC} without
-     * requiring authentication.
+     * requiring authentication, using HTTP conditional caching ({@code ETag} /
+     * {@code 304 Not Modified}) and {@code immutable} CDN cache headers.
      *
-     * @param fileId UUID of the public file
-     * @return HTTP 200 OK streaming the raw {@link Resource} bytes
+     * <p>
+     * Because Content-Addressable Storage (CAS) blobs are immutable under their
+     * SHA-256 hash, returning that hash as a strong {@code ETag} lets browsers and
+     * CDNs skip re-downloading unchanged files when {@code If-None-Match} matches.
+     *
+     * @param fileId     UUID of the public file
+     * @param webRequest Spring web request wrapper used to inspect
+     *                   {@code If-None-Match}
+     * @return HTTP {@code 304 Not Modified} (empty body) if the client's cached
+     *         ETag
+     *         matches, or {@code 200 OK} streaming the raw {@link Resource} bytes
      */
     @GetMapping("/public/{fileId}/download")
-    @Operation(summary = "Public file download", description = "Streams a PUBLIC file without requiring a JWT token and increments its download counter.")
-    public ResponseEntity<Resource> downloadPublicFile(@PathVariable UUID fileId) {
+    @Operation(summary = "Public file download", description = "Streams a PUBLIC file with ETag / 304 Not Modified conditional caching and immutable CDN headers.")
+    public ResponseEntity<Resource> downloadPublicFile(
+            @PathVariable UUID fileId,
+            ServletWebRequest webRequest) {
         log.info("HTTP GET /api/v1/shares/public/{}/download (anonymous public request)", fileId);
         FileDownload download = shareService.downloadPublicFile(fileId);
-        return buildDownloadResponse(download);
+
+        // Use the immutable CAS SHA-256 digest as a strong HTTP ETag fingerprint
+        String eTag = download.metadata().getContent().getSha256Hash();
+
+        // Safe to cache publicly for 1 year because CAS content at this hash never
+        // mutates
+        CacheControl cacheControl = CacheControl.maxAge(365, TimeUnit.DAYS).cachePublic().immutable();
+
+        // Short-circuit with 304 Not Modified (0 body bytes) if client's If-None-Match
+        // matches
+        if (webRequest.checkNotModified(eTag)) {
+            return ResponseEntity.status(HttpStatus.NOT_MODIFIED)
+                    .cacheControl(cacheControl)
+                    .eTag(eTag)
+                    .build();
+        }
+
+        // First-time or cache-miss download: attach filename and stream full file bytes
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentDisposition(ContentDisposition.attachment()
+                .filename(download.metadata().getFilename())
+                .build());
+
+        return ResponseEntity.ok()
+                .headers(headers)
+                .cacheControl(cacheControl)
+                .eTag(eTag)
+                .contentType(MediaType.parseMediaType(download.metadata().getActualMimeType()))
+                .contentLength(download.metadata().getFileSizeBytes())
+                .body(download.resource());
     }
 
     /**

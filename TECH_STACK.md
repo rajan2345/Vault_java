@@ -57,3 +57,8 @@
 | :--- | :--- | :--- | :--- |
 | **Redis + Spring `@Cacheable` / `@CacheEvict`** | Sub-millisecond shared RAM cache across all app instances, automatic JSON serialization, and clean TTL/eviction. | **JVM `ConcurrentHashMap` / Caffeine**: Each server holds a separate stale copy and loses cache on restart. | *"We use Redis Cache-Aside (`@Cacheable` + TTL + `@CacheEvict`) so horizontal nodes never serve stale stats."* |
 | **Bucket4j `LettuceBasedProxyManager` (Redis Lua)** | Atomic cross-node token-bucket enforcement + automatic TTL eviction for inactive IPs. | **Local `ConcurrentHashMap`** (leaks memory & doubles limits on 2 nodes) or **SQL table** (too slow per request). | *"Redis-backed Bucket4j uses atomic Lua scripts so rate limits stay accurate across multiple servers with automatic TTL cleanup."* |
+
+### Idea #27: HTTP Conditional Caching (`ETag` + `304 Not Modified`)
+| Choice | Why We Chose It | Why Not the Alternative? | Interview One-Liner |
+| :--- | :--- | :--- | :--- |
+| **Strong `ETag` (SHA-256) + `ServletWebRequest.checkNotModified`** | Exact byte-level fingerprint already stored in CAS; returns `304 Not Modified` with 0 body bytes. | **`Last-Modified` header**: Only 1-second resolution and sensitive to server clock skew. | *"We reuse our CAS SHA-256 hash as a strong `ETag` so repeat public fetches short-circuit with `304 Not Modified`."* |

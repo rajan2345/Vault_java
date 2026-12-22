@@ -360,3 +360,42 @@ Q-17: Why does VS Code still show `Missing artifact com.bucket4j:bucket4j_jdk17-
 - **Stale IDE Cache**: VS Code's Java Language Server (`redhat.java`) caches the previous Maven dependency graph in memory and does not always re-run Maven resolution automatically after `pom.xml` edits.
 - **Fix in VS Code**: Press `Ctrl+Shift+P` $\rightarrow$ run **`Java: Clean Java Language Server Workspace`** (or **`Java: Reload Projects`**) so the IDE re-reads `pom.xml` (`8.23.0`) from `~/.m2/repository/`.
 
+---
+
+Q-18: What is HTTP Conditional Caching (`ETag` + `304 Not Modified` + `immutable`), and is it important to build?
+
+### 1. Plain-English Explanation (The Fingerprint Analogy)
+Suppose Alice shares a **10 MB public PDF** (`PUBLIC`), and 1,000 people open that link twice:
+- **Without `ETag`**: Every single reload reads **10 MB** from disk and sends **10 MB** over the network again (`200 OK`).
+- **With `ETag` (`304 Not Modified`)**:
+  1. On Download #1, Spring Boot sends the file's **SHA-256 hash** as an HTTP header: **`ETag: "a94a8fe5..."`**.
+  2. On Download #2, the browser automatically sends **`If-None-Match: "a94a8fe5..."`**.
+  3. Spring Boot checks if the file's hash still matches. If yes, it replies **`304 Not Modified`** with **0 bytes** in the body—skipping disk I/O and network transfer completely!
+
+### 2. What About `Cache-Control: public, max-age=31536000, immutable`?
+Tells browsers and CDNs (Cloudflare / CloudFront) they can cache public static blobs for 1 year without even re-checking—while keeping private/expiring `/preview` responses strict with `Cache-Control: no-store`.
+
+### 3. Is It Important?
+- **Yes—high ROI for 5 minutes of work!** You already have `sha256Hash` in `FileContent`, so it's literally **~10 lines in `ShareController.java`** and directly answers classic SDE-1 HTTP caching interview questions (`ETag` vs `Last-Modified`, `304 Not Modified`).
+
+---
+
+Q-19: How is HTTP Conditional Caching (`ETag` / `304`) different from the Redis Cache (`Idea #17`) we already built?
+
+### They Cache at Completely Different Layers of the Internet!
+
+```text
+[ User's Browser / CDN ] ────(Internet)────► [ Spring Boot ] ──► [ Redis ] ──► [ PostgreSQL / Disk ]
+        ▲                                                            ▲
+  Idea #27 (ETag / 304)                                       Idea #17 (Redis)
+  Lives on CLIENT / CDN!                                      Lives on BACKEND!
+  Saves: 10 MB file transfer                                  Saves: 4 SQL queries
+```
+
+| Dimension | Redis Cache (`Idea #17`) | HTTP `ETag` + `304` (`Idea #27`) |
+| :--- | :--- | :--- |
+| **Where is the data stored?** | On **your server** (Redis RAM). | On the **user's browser / phone / CDN**! |
+| **What does it cache?** | Small computed JSON (`StorageStatsResponse`, rate-limit buckets). Never 50 MB videos! | Whole downloaded **files** (10 MB PDFs, images, videos) on the user's device. |
+| **What does it save?** | **PostgreSQL CPU & query time** (`< 1 ms` vs 4 SQL queries). | **Network bandwidth & disk I/O** (`304 Not Modified` sends **0 body bytes** over the internet!). |
+| **Interview Takeaway** | Speeds up your backend when a request arrives. | Stops the server from re-sending 10 MB files the browser already has! |
+

@@ -492,3 +492,16 @@ Now: `RateLimitService` delegates bucket storage to **`ProxyManager<String>`** (
 
 ### 2. Why `sync = true` Is Helpful (Cache Stampede Defense)
 Adding `@Cacheable(value = "systemStats", sync = true)` ensures that if the 60s TTL expires and 100 admins refresh at the exact same millisecond, **only 1 thread** queries PostgreSQL while the other 99 wait for the newly cached Redis value!
+
+---
+
+## Idea #27 — File 1 (Only File!): `ShareController.java` (`ETag` + `304 Not Modified` + `immutable`)
+
+### 1. Core Concept
+When `GET /api/v1/shares/public/{fileId}/download` runs:
+1. We grab `String sha256 = download.metadata().getContent().getSha256Hash();`.
+2. We build `CacheControl.maxAge(365, TimeUnit.DAYS).cachePublic().immutable()` (emits `Cache-Control: max-age=31536000, public, immutable`).
+3. We call Spring's **`webRequest.checkNotModified(sha256)`**:
+   - Automatically inspects the incoming `If-None-Match` header (handling quotes and comma-separated ETags).
+   - If it matches `sha256` $\rightarrow$ returns **`304 Not Modified`** with **0 bytes** in the body!
+   - If it doesn't match (first download) $\rightarrow$ streams the file (`200 OK`) with `ETag: "<sha256>"` so the browser caches it for next time!

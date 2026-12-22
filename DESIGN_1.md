@@ -303,3 +303,23 @@ Instead of each JVM holding its own `ConcurrentHashMap<String, Bucket>`, Bucket4
 4. `RedisConfig.java` (`@EnableCaching` + JSON `RedisCacheConfiguration` + Bucket4j `ProxyManager`)
 5. `RateLimitService.java` — Upgrade from `ConcurrentHashMap` to Redis `ProxyManager`
 6. `AdminService.java` + `FileService.java` — Add `@Cacheable("systemStats")` & `@CacheEvict(value = "systemStats", allEntries = true)`
+
+---
+
+## Feature #5: HTTP Conditional Caching (`ETag` + `304 Not Modified` + `immutable`) (`IDEA #27`)
+
+### 1. The Problem & Real-World Analogy
+Suppose Alice shares a **10 MB PDF** as `PUBLIC`, and 1,000 browsers or a CDN re-fetch `GET /api/v1/shares/public/{fileId}/download`.
+- **Today**: Every request reads 10 MB off disk and streams 10 MB over the network again (`200 OK`).
+- **With `ETag` + `304 Not Modified`**:
+  1. On the first download, Spring Boot emits **`ETag: "<sha256_hash>"`** and **`Cache-Control: public, max-age=31536000, immutable`**.
+  2. On repeat requests, the browser sends **`If-None-Match: "<sha256_hash>"`**.
+  3. Spring's `ServletWebRequest.checkNotModified(sha256Hash)` compares the header against the file's SHA-256 hash and replies **`304 Not Modified`** with **0 body bytes**!
+
+### 2. Why `ETag` (SHA-256) Over `Last-Modified`?
+- **`Last-Modified`** only has **1-second** granularity and breaks when clocks drift or files are restored with new timestamps.
+- **`ETag` = SHA-256 Hash** is an **exact mathematical fingerprint** of the file bytes that we already store in `file_contents`!
+
+### 3. Why `public, max-age=31536000, immutable` ONLY on Public CAS Downloads?
+- **Public downloads**: Content-addressable blobs never mutate under the same `FileContent` hash, so CDNs/browsers can cache them for 1 year safely.
+- **Private `/preview` endpoint**: Keeps `Cache-Control: no-store` so sensitive documents are never persisted in browser disk cache!

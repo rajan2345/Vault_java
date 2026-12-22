@@ -510,3 +510,30 @@ docker exec -it filevault_redis redis-cli keys '*systemStats*'
 3. Upload a file via **`POST /api/v1/files/upload`**, then re-run **`GET /api/v1/admin/stats`** — `totalUserFilesCount` increments immediately because `@CacheEvict` cleared the stale Redis entry!
 
 > **What to say**: *"Moving Bucket4j from JVM `ConcurrentHashMap` to Redis Lua scripts keeps rate limits accurate across horizontal nodes and prevents IP memory leaks via TTL, while `@Cacheable(sync = true)` + `@CacheEvict` + 60s TTL protects PostgreSQL from repeated aggregation queries and Cache Stampedes."*
+
+---
+
+### Demo 13: HTTP Conditional Caching (`ETag` + `304 Not Modified` + `immutable`) (`IDEA #27`)
+**Goal**: Prove `GET /api/v1/shares/public/{fileId}/download` emits the file's SHA-256 hash as a strong `ETag` + `immutable` header, and returns `304 Not Modified` with 0 body bytes when `If-None-Match` matches.
+
+#### Step 1: Mark a File `PUBLIC` & Test `200` $\rightarrow$ `304 Not Modified` (`fish`)
+```fish
+set ALICE_TOKEN (curl -s -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"alice","password":"Password123!"}' | jq -r '.data.accessToken')
+
+set PUBLIC_ID (curl -s "http://localhost:8080/api/v1/files" \
+  -H "Authorization: Bearer $ALICE_TOKEN" | jq -r '.data[0].id')
+
+curl -s -X PATCH "http://localhost:8080/api/v1/shares/$PUBLIC_ID/visibility?visibility=PUBLIC" \
+  -H "Authorization: Bearer $ALICE_TOKEN" | jq '.data.visibility'
+
+# 1. First fetch -> HTTP 200 + ETag + Cache-Control: max-age=31536000, public, immutable
+curl -s -I "http://localhost:8080/api/v1/shares/public/$PUBLIC_ID/download"
+
+# 2. Conditional fetch with If-None-Match -> HTTP 304 Not Modified (0 body bytes!)
+set ETAG (curl -s -I "http://localhost:8080/api/v1/shares/public/$PUBLIC_ID/download" | awk -F': ' '/^ETag:/ {print $2}' | tr -d '\r')
+curl -s -I "http://localhost:8080/api/v1/shares/public/$PUBLIC_ID/download" -H "If-None-Match: $ETAG"
+```
+
+> **What to say**: *"Because CAS blobs are immutable under their SHA-256 digest, we reuse that hash as a strong `ETag` and emit `Cache-Control: max-age=31536000, public, immutable`—cutting repeat public download bandwidth to 0 bytes via `304 Not Modified`, while private `/preview` stays `no-store`."*

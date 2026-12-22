@@ -24,6 +24,7 @@ Java 27 + Spring Boot + Spring Security (JWT) + PostgreSQL + Flyway + Apache Tik
 - **View-Only Multi-Media Content Previewer:** Built an inline preview pipeline (`GET /api/v1/shares/{fileId}/preview`) supporting images, GIFs, PDFs, audio, video, and text for owners, `PUBLIC` files, and `READ`/`DOWNLOAD` shares using `@Transactional(readOnly = true)`, `Content-Disposition: inline`, `ResourceRegion` HTTP `206 Partial Content` (`1 MB` chunks), XSS MIME blocking (`image/svg+xml`, `text/html`), `nosniff`/`no-store` headers, and a zero-build `fetch()` + `Blob` URL viewer (`viewer.html`).
 - **Expiring Share Links & Live Async Audit Trail:** Evolved `file_shares` via `Flyway` `V2__add_share_expiry.sql` (`TIMESTAMP WITH TIME ZONE` + partial index), enforcing `@Future` input validation, lazy read-time expiration (`410 Gone`), and non-blocking `audit_logs` persistence across uploads, shares, previews, downloads, and deletions using `@EnableAsync` + `GET /api/v1/admin/audit-logs`.
 - **Race-Free CAS Uploads & Idempotent Retries:** Eliminated simultaneous-upload `DataIntegrityViolationException` races and Java lost updates by replacing read-modify-write logic with PostgreSQL `INSERT ... ON CONFLICT (sha256_hash) DO UPDATE RETURNING reference_count`, serializing deletions with `@Lock(PESSIMISTIC_WRITE)` (`SELECT ... FOR UPDATE`), and persisting per-user `Idempotency-Key` records (`V3__add_idempotency_keys.sql`).
+- **Redis Distributed Caching & Rate Limiting:** Migrated `Bucket4j` from single-JVM `ConcurrentHashMap` to shared `Redis` via `LettuceBasedProxyManager` with TTL eviction, and added JSON Cache-Aside caching (`@Cacheable(sync = true)` + `60s` TTL + `@CacheEvict`) with an explicit `RedisCacheManager` and `@Jacksonized` DTO deserialization.
 
 ---
 
@@ -39,6 +40,7 @@ Java 27 + Spring Boot + Spring Security (JWT) + PostgreSQL + Flyway + Apache Tik
 | **B6** | View-Only Multi-Media Previewer | `ResourceRegion`, `206 Partial Content`, `inline`, `nosniff`, `viewer.html` | Why `ResourceRegion` over `byte[]`, why block SVG/HTML, and why `fetch()` + `Blob` URL? | **Q8–Q11** | [C06](../guide-backend/C06-inline-media-previewer.md) |
 | **B7** | Expiring Shares & Async Audit | `V2`, partial index, `410 Gone`, `@EnableAsync` | Why `V2` + partial index, why `410 Gone`, and why `@EnableAsync` matters for `readOnly`? | **Q12–Q13** | [C07](../guide-backend/C07-expiring-shares-and-async-audit.md) |
 | **B8** | CAS Concurrency & Idempotency | `ON CONFLICT DO UPDATE`, `PESSIMISTIC_WRITE`, `Idempotency-Key` | Why PostgreSQL `UPSERT` over `synchronized`, why `FOR UPDATE`, and why `Idempotency-Key`? | **Q14–Q16** | [C08](../guide-backend/C08-cas-concurrency-and-idempotency.md) |
+| **B9** | Redis Caching & Rate Limiting | `LettuceBasedProxyManager`, `@Cacheable(sync=true)`, `@CacheEvict`, `RedisCacheManager` | Why Redis over `ConcurrentHashMap`, how do you prevent Cache Stampede/Penetration/Avalanche, and why `@Jacksonized`? | **Q17–Q19** | [C09](../guide-backend/C09-redis-caching-and-rate-limiting.md) |
 
 ---
 
@@ -282,6 +284,45 @@ An in-memory `ConcurrentHashMap` loses all keys on server restart and fails behi
 
 ---
 
+### Q17 Why move Bucket4j from `ConcurrentHashMap` to Redis (`LettuceBasedProxyManager`)?
+- **Pillar**: B9
+- **Trigger**: *"Migrated `Bucket4j` from single-JVM `ConcurrentHashMap` to shared `Redis` via `LettuceBasedProxyManager` with TTL eviction"*
+- **Evaluates**: Horizontal scaling, memory leaks, and Redis driver architecture
+- **Study Link**: [C09 Redis Caching & Rate Limiting](../guide-backend/C09-redis-caching-and-rate-limiting.md)
+
+**Interviewer Question**: Your `ConcurrentHashMap` rate limiter worked fine in dev. Why move it to Redis with `ExpirationAfterWriteStrategy`, and why does Spring Boot use Lettuce instead of Jedis?
+
+**Spoken Answer**:
+A `ConcurrentHashMap` lives inside one JVM's heap—so behind a load balancer with 3 Spring Boot instances, a user gets 3× the allowed rate limit, and anonymous `ip:...` entries leak RAM forever because `ConcurrentHashMap` has no TTL expiration. Moving to `Bucket4jLettuce.casBasedBuilder(connection)` stores buckets in shared Redis and executes token checks via atomic Lua scripts across all nodes, while `ExpirationAfterWriteStrategy` automatically expires inactive buckets. We use Lettuce over Jedis because Lettuce runs on Netty non-blocking I/O—one single connection is thread-safe across all Tomcat threads, whereas Jedis uses blocking I/O and needs a connection pool per thread.
+
+---
+
+### Q18 How do `@Cacheable(sync = true)`, `@CacheEvict`, and `60s` TTL handle Cache Stampede, Penetration & Avalanche?
+- **Pillar**: B9
+- **Trigger**: *"JSON Cache-Aside caching (`@Cacheable(sync = true)` + `60s` TTL + `@CacheEvict`)"*
+- **Evaluates**: Caching patterns and production failure modes
+- **Study Link**: [C09 Redis Caching & Rate Limiting](../guide-backend/C09-redis-caching-and-rate-limiting.md)
+
+**Interviewer Question**: Why use both `@CacheEvict` and a 60-second TTL on `getSystemStorageStats()`, and how do you handle Cache Stampede, Cache Penetration, and Cache Avalanche?
+
+**Spoken Answer**:
+`@CacheEvict(value = "systemStats", allEntries = true)` on `uploadFile`, `deleteFile`, and `deleteAnyFile` clears outdated ("stale") stats from Redis the instant a file changes through our API, while the 60-second TTL acts as a self-healing safety net if rows are ever updated outside `FileService`. For **Cache Stampede**, setting `sync = true` on `@Cacheable` ensures that if 100 admins refresh right as the TTL expires, only 1 thread queries PostgreSQL while the others wait for the repopulated Redis value. For **Cache Penetration** (repeated misses for non-existent IDs), we use Bloom filters or short-TTL negative caching; for **Cache Avalanche** (thousands of keys expiring simultaneously), we add random jitter to TTLs.
+
+---
+
+### Q19 Why did Spring Boot 4 require an explicit `RedisCacheManager` bean and `@Jacksonized` on `StorageStatsResponse`?
+- **Pillar**: B9
+- **Trigger**: *"explicit `RedisCacheManager` and `@Jacksonized` DTO deserialization"*
+- **Evaluates**: Spring Boot 4 internals and Jackson serialization mechanics
+- **Study Link**: [C09 Redis Caching & Rate Limiting](../guide-backend/C09-redis-caching-and-rate-limiting.md)
+
+**Interviewer Question**: What failed when you first added `@EnableCaching`, and why couldn't Jackson deserialize `StorageStatsResponse` from Redis without `@Jacksonized`?
+
+**Spoken Answer**:
+In Spring Boot 4's modularized starters, `spring-boot-starter-data-redis` does not pull in `spring-boot-starter-cache` auto-configuration, so `@EnableCaching` threw `NoSuchBeanDefinitionException: No qualifying bean of type 'CacheManager'` (`ERR-009`) until we registered `RedisCacheManager.builder(connectionFactory).cacheDefaults(cacheConfiguration).build()` explicitly in `RedisConfig`. Second, we configured `RedisSerializer.json()` so cached entries are human-readable JSON in `redis-cli` rather than binary Java serialization. Because `StorageStatsResponse` has `final` fields and `@Builder` with no default no-arg constructor, adding `@Jacksonized` tells Lombok to wire `@JsonDeserialize(builder = ...)` so Jackson reconstructs the DTO cleanly on Cache Hits.
+
+---
+
 ## Source Evidence Index
 
 | Topic | Verified Relative Path & Symbol | Maps To |
@@ -297,3 +338,4 @@ An in-memory `ConcurrentHashMap` loses all keys on server restart and fails behi
 | Inline Multi-Media Previewer & Range Streaming | `ShareService.java` (`BLOCKED_PREVIEW_MIME_TYPES` L44, `previewSharedFile` L315), `ShareController.java` (`PREVIEW_CHUNK_SIZE_BYTES` L61, `previewSharedFile` L179, `buildPreviewResponse` L249), `SecurityConfig.java` (L102), `RateLimitFilter.java` (L89), `static/viewer.html` | B6 / Q8–Q11 / C06 |
 | Expiring Share Links & Live Async Audit | `V2__add_share_expiry.sql` (`L7–L15`), `FileShare.java` (`isExpired` `L118`), `ShareRequest.java` (`@Future` `L49`), `FilevaultApplication.java` (`@EnableAsync`), `ShareService.java` (`L237–L376`), `AdminController.java` (`getAuditLogs` `L140`) | B7 / Q12–Q13 / C07 |
 | CAS Concurrency & Idempotency-Key | `V3__add_idempotency_keys.sql` (`L7–L18`), `IdempotencyKey.java`, `IdempotencyKeyRepository.java`, `FileContentRepository.java` (`upsertAndReturnRefCount`, `findByIdForUpdate`), `FileService.java` (`L119–L285`, `L384–L420`), `FileController.java` (`L87–L98`) | B8 / Q14–Q16 / C08 |
+| Redis Caching & Distributed Rate Limiting | `docker-compose.yml` (`filevault_redis`), `pom.xml` (`bucket4j_jdk17-lettuce:8.23.0`), `RedisConfig.java` (`cacheManager`, `bucket4jProxyManager`), `RateLimitService.java`, `StorageStatsResponse.java` (`@Jacksonized`), `AdminService.java` (`@Cacheable`, `@CacheEvict`), `FileService.java` (`@CacheEvict`) | B9 / Q17–Q19 / C09 |
