@@ -227,3 +227,79 @@ POST /api/v1/files/upload  (Header: Idempotency-Key: abc-123)
 2. `IdempotencyKey.java` + `IdempotencyKeyRepository.java` — Entity & lookup repository
 3. `FileContentRepository.java` — Atomic PostgreSQL `UPSERT` + `PESSIMISTIC_WRITE` locked finder
 4. `FileService.java` + `FileController.java` — Wire `Idempotency-Key` header + atomic CAS upsert & locked delete
+
+---
+
+## Feature #4: Redis Distributed Caching & Rate Limiting (`IDEA #17`)
+
+### 1. The 2 Real Problems We Are Solving
+
+Right now, FileVault runs cleanly on **1 single server**, **but** hits two major walls as traffic grows or when we add a 2nd server behind a load balancer:
+
+1. **Problem A — Repeated Expensive Aggregation Queries**:
+   Look at `AdminService.getSystemStorageStats()`: every single refresh runs **4 full-table SQL queries** (`users`, `file_contents` SUM, `user_files` COUNT, `file_contents` COUNT). At 1,000,000 files, scanning and summing those tables on every page load hammers PostgreSQL CPU!
+2. **Problem B — Single-JVM Rate-Limit Memory (`ConcurrentHashMap`)**:
+   `RateLimitService` currently stores Bucket4j buckets in JVM RAM (`ConcurrentHashMap<String, Bucket>`):
+   - **Broken across 2+ servers**: If Alice hits Server 1 (2 requests) and Server 2 (2 requests), she gets **double** the allowed rate limit!
+   - **Memory leak over time**: Old anonymous IP keys (`"ip:..."`) stay in RAM forever because `ConcurrentHashMap` has no automatic TTL expiration!
+
+---
+
+### 2. Tech #1: Redis + Spring Cache (`@EnableCaching`, `@Cacheable`, `@CacheEvict`)
+
+#### What Is Redis & What Does Spring Cache Implement?
+- **Redis** is an ultra-fast **in-memory key-value data store** running in its own Docker container (`redis:7-alpine`, port `6379`). Think of PostgreSQL as your **filing cabinet on hard disk** (durable, slower for repeated aggregations), and Redis as a **whiteboard right next to the desk in RAM** (sub-millisecond reads!).
+- **Spring Cache (`@EnableCaching` + `@Cacheable` + `@CacheEvict`)** implements the **Cache-Aside (Lazy Loading) Pattern** automatically using Spring AOP proxies—zero manual `redisTemplate.opsForValue().get()` boilerplate in your business services!
+
+#### How It Works Under the Hood (Cache-Aside + Eviction)
+```text
+1. Admin calls GET /api/v1/admin/stats:
+   @Cacheable("systemStats")
+        │
+        ▼
+   [ Spring Cache AOP Proxy checks Redis key "systemStats::SimpleKey []" ]
+     ├── CACHE HIT  (< 1 ms) ──► Deserializes JSON from Redis & returns immediately!
+     │                           (ZERO SQL queries sent to PostgreSQL!)
+     └── CACHE MISS          ──► Runs AdminService.getSystemStorageStats() (4 SQL queries)
+                                 Saves result JSON into Redis with TTL = 60s
+                                 Returns result!
+
+2. Any user uploads or deletes a file (`FileService.uploadFile` / `deleteFile`):
+   @CacheEvict(value = "systemStats", allEntries = true)
+     └── Immediately deletes the stale Redis key so the next dashboard read stays accurate!
+```
+
+#### Classic Production Failure Modes (SDE-1 Interview Gold!)
+1. **Cache Stampede**: A hot key expires and 500 concurrent requests all miss Redis at once and slam PostgreSQL simultaneously. *(Fix: `sync = true` on `@Cacheable` or probabilistic early refresh.)*
+2. **Cache Penetration**: Attackers query non-existent IDs that never exist in DB or cache. *(Fix: Bloom filters or short-TTL negative caching.)*
+3. **Cache Avalanche**: Thousands of keys expire at the exact same second. *(Fix: add random jitter to TTLs.)*
+
+#### Why This Over Alternatives?
+- **Vs. In-Memory `ConcurrentHashMap` / Caffeine**: Local JVM caches cannot be shared across 2+ Spring Boot instances (Server 1 would show stale stats after Server 2 processed an upload!).
+- **Vs. No Cache**: Repeated `SUM`/`COUNT` aggregations degrade PostgreSQL under load.
+
+---
+
+### 3. Tech #2: Distributed Bucket4j via Redis (`LettuceBasedProxyManager`)
+
+#### What Is It & What Does It Implement?
+Instead of each JVM holding its own `ConcurrentHashMap<String, Bucket>`, Bucket4j's **`ProxyManager<String>`** stores every user/IP's token bucket inside **shared Redis** using Spring Boot's **Lettuce** Redis client.
+
+#### How It Works Under the Hood
+- When `RateLimitFilter` calls `tryConsume("user:alice")`, Bucket4j sends an **atomic Lua script** to Redis.
+- Redis executes the token refill math + decrement **atomically in one single thread** (zero race conditions even across 10 Spring Boot servers!).
+- Each bucket gets an automatic **Redis TTL** (ExpirationAfterWrite), so inactive anonymous IP buckets automatically vanish from RAM!
+
+#### Why This Over Alternatives?
+- **Vs. JVM `ConcurrentHashMap`**: Shared across all servers + automatic TTL eviction (zero RAM leak!).
+- **Vs. PostgreSQL `rate_limits` table**: Disk-backed SQL `UPDATE`s on every HTTP request would crush database latency (`5–20 ms` vs `< 1 ms` in Redis).
+
+---
+
+### 4. Exact Files We Will Build in Phase B (One File at a Time)
+1. `docker-compose.yml` — Add `redis:7-alpine` container (`6379`) with healthcheck
+2. `filevault/pom.xml` — Add `spring-boot-starter-data-redis` + `bucket4j_jdk17-lettuce`
+3. `application.yaml` — Configure `spring.data.redis.host/port`
+4. `RedisConfig.java` (`@EnableCaching` + JSON `RedisCacheConfiguration` + Bucket4j `ProxyManager`)
+5. `RateLimitService.java` — Upgrade from `ConcurrentHashMap` to Redis `ProxyManager`
+6. `AdminService.java` + `FileService.java` — Add `@Cacheable("systemStats")` & `@CacheEvict(value = "systemStats", allEntries = true)`

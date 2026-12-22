@@ -35,6 +35,7 @@ import org.springframework.web.multipart.MultipartFile;
 import com.filevault.modules.audit.service.AuditService;
 import com.filevault.modules.file.entity.IdempotencyKey;
 import com.filevault.modules.file.repository.IdempotencyKeyRepository;
+import org.springframework.cache.annotation.CacheEvict;
 
 import java.io.BufferedInputStream;
 import java.io.IOException;
@@ -115,6 +116,7 @@ public class FileService {
     /**
      * Convenience overload for uploading without an {@code Idempotency-Key} header.
      */
+    @CacheEvict(value = "systemStats", allEntries = true)
     @Transactional
     public UploadResponse uploadFile(String username, MultipartFile file, UUID folderId) {
         return uploadFile(username, file, folderId, null);
@@ -132,6 +134,7 @@ public class FileService {
      * @return an {@link UploadResponse} containing file metadata and deduplication
      *         savings
      */
+    @CacheEvict(value = "systemStats", allEntries = true)
     @Transactional
     public UploadResponse uploadFile(String username, MultipartFile file, UUID folderId, String idempotencyKey) {
         if (file == null || file.isEmpty()) {
@@ -190,42 +193,6 @@ public class FileService {
             log.error("Failed to process uploaded file stream for '{}': {}", filename, e.getMessage());
             throw new InvalidFileException("Failed to read uploaded file stream");
         }
-
-        // // 4. Perform CAS deduplication lookup by SHA-256 hash
-        // Optional<FileContent> existingContent =
-        // fileContentRepository.findBySha256Hash(sha256Hash);
-        // boolean deduplicated;
-        // FileContent content;
-
-        // if (existingContent.isPresent()) {
-        // // Duplicate content found: increment reference count, skip disk write!
-        // deduplicated = true;
-        // content = existingContent.get();
-        // content.incrementRefCount();
-        // content = fileContentRepository.save(content);
-        // log.info("CAS deduplication hit for hash {} (refCount={}) — 0 bytes written
-        // to disk",
-        // sha256Hash, content.getReferenceCount());
-        // } else {
-        // // Unique content: persist physical blob via StorageService and record
-        // // FileContent
-        // deduplicated = false;
-        // String storagePath;
-        // try (InputStream storeStream = file.getInputStream()) {
-        // storagePath = storageService.store(storeStream, sha256Hash);
-        // } catch (IOException e) {
-        // throw new AppException("Failed to read file stream for storage",
-        // HttpStatus.INTERNAL_SERVER_ERROR);
-        // }
-
-        // content = FileContent.builder()
-        // .sha256Hash(sha256Hash)
-        // .fileSizeBytes(fileSize)
-        // .storagePath(storagePath)
-        // .referenceCount(1)
-        // .build();
-        // content = fileContentRepository.save(content);
-        // }
 
         // 4. Atomic PostgreSQL UPSERT(eliminates concurrent insert crashes & lost
         // updates)
@@ -380,6 +347,7 @@ public class FileService {
      * @param username the authenticated username
      * @param fileId   the UUID of the file to delete
      */
+    @CacheEvict(value = "systemStats", allEntries = true)
     @Transactional
     public void deleteFile(String username, UUID fileId) {
         User user = getUserByUsername(username);

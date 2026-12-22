@@ -51,13 +51,12 @@
 
 ## 4. 🚦 Current Resume Position
 
-- **Active Feature**: Next in Recommended SDE-1 Order: **Idea #17 — Redis Distributed Caching (`@Cacheable` / `@CacheEvict`) & Distributed Bucket4j Rate Limiting** ([IDEA.md](file:///home/rzn/Projects/filevault_java/IDEA.md)).
+- **Active Feature**: Next in Recommended SDE-1 Order: **Idea #27 — HTTP Conditional Caching (`ETag` + `304 Not Modified` + `immutable`)** ([IDEA.md](file:///home/rzn/Projects/filevault_java/IDEA.md)).
 - **Completed**:
   - Phases 1–7 MVP
-  - **Idea #1 — View-Only Multi-Media Content Previewer** (`C06`, `B6`, `Q8–Q11` in `interview-prep/`).
-  - **Idea #12 — Expiring Share Links & Live `@EnableAsync` Audit Trail** (`V2__add_share_expiry.sql`, `FileShare`, `ShareRequest`, `@EnableAsync`, `ShareService`, `FileService`, `AdminController`).
-  - **Idea #28 — CAS Concurrency Race Protection & `Idempotency-Key`** (`V3__add_idempotency_keys.sql`, `IdempotencyKey`, `IdempotencyKeyRepository`, `FileContentRepository` atomic `UPSERT` + `PESSIMISTIC_WRITE`, `FileService`, `FileController`). Verified via Flyway `V3`, `curl`, and `psql`.
-- **Next Immediate Step**: Start **Phase A** of **Idea #17** (Redis Distributed Caching + Distributed Rate Limiting).
+  - **Idea #1** (Media Previewer, `C06`), **Idea #12** (Expiring Shares + `@EnableAsync` Audit, `C07`), **Idea #28** (CAS Concurrency + `Idempotency-Key`, `C08`).
+  - **Idea #17 — Redis Distributed Caching & Distributed Rate Limiting** (`docker-compose.yml`, `pom.xml`, `application.yaml`, `RedisConfig.java`, `RateLimitService.java`, `StorageStatsResponse.java` `@Jacksonized`, `AdminService.java` `@Cacheable(sync=true)`, `FileService.java` `@CacheEvict`). Verified via `curl` & `redis-cli` (`systemStats::SimpleKey []` + `user:*` / `ip:*` buckets).
+- **Next Immediate Step**: Start **Phase A** of **Idea #27** (`ETag` + `304 Not Modified` + `Cache-Control: immutable`).
   - **Remaining files in Idea #28**:
     1. `V3__add_idempotency_keys.sql`
     2. `IdempotencyKey.java` + `IdempotencyKeyRepository.java`

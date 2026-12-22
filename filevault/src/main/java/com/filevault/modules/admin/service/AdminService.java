@@ -19,6 +19,8 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Cacheable;
 
 import java.util.UUID;
 
@@ -63,6 +65,7 @@ public class AdminService {
      * @return {@link StorageStatsResponse} containing global logical vs. physical
      *         byte metrics
      */
+    @Cacheable(value = "systemStats", sync = true)
     @Transactional(readOnly = true)
     public StorageStatsResponse getSystemStorageStats() {
         long totalLogicalBytes = userRepository.findAll().stream()
@@ -131,6 +134,7 @@ public class AdminService {
      *
      * @param fileId UUID of the logical file to remove
      */
+    @CacheEvict(value = "systemStats", allEntries = true)
     @Transactional
     public void deleteAnyFile(UUID fileId) {
         UserFile userFile = userFileRepository.findById(fileId)

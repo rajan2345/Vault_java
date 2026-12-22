@@ -49,6 +49,8 @@ Secure File Vault is a multi-user file storage and sharing REST API built to sol
 | **C04** | [Stateless JWT Auth, RBAC & Share Access Control](../guide-backend/C04-stateless-jwt-rbac.md) \| [Interactive HTML: Security & Share Gate](../guide-backend/topics/C04-stateless-jwt-rbac.html) | C03 | `SessionCreationPolicy.STATELESS`, `OncePerRequestFilter`, `ROLE_ADMIN` matcher, `READ` vs `DOWNLOAD` vs `PUBLIC` checks | **B4, Q5, Q6** |
 | **C05** | [Dynamic Search (`Specification`), Flyway & Async Audit Trail](../guide-backend/C05-async-audit-and-search.md) | C01, C04 | Flyway vs Hibernate DDL, `CriteriaBuilder` dynamic `WHERE` predicates, `@Async` audit architecture & current `@EnableAsync` wiring gap | **B5, Q7** |
 | **C06** | [View-Only Multi-Media Content Previewer](../guide-backend/C06-inline-media-previewer.md) | C04 | `Content-Disposition: inline`, `ResourceRegion` HTTP `206`, SVG/HTML XSS blocklist, `nosniff`, `no-store`, `fetch()` + `Blob` URL viewer | **B6, Q8–Q11** |
+| **C07** | [Expiring Share Links & Live `@EnableAsync` Audit Trail](../guide-backend/C07-expiring-shares-and-async-audit.md) | C04, C05 | Flyway `V2` + partial index, `@Future`, `410 Gone`, `@EnableAsync` AOP proxy, `readOnly = true` vs `INSERT`, `/admin/audit-logs` | **B7, Q12–Q13** |
+| **C08** | [CAS Concurrency Race Protection & `Idempotency-Key`](../guide-backend/C08-cas-concurrency-and-idempotency.md) | C01 | PostgreSQL `ON CONFLICT DO UPDATE` vs `synchronized`, `PESSIMISTIC_WRITE` (`FOR UPDATE`), `V3` `Idempotency-Key` | **B8, Q14–Q16** |
 
 ---
 
@@ -72,13 +74,15 @@ Secure File Vault is a multi-user file storage and sharing REST API built to sol
 | **B4** | Stateless JWT Security & Granular File Sharing | [C04](../guide-backend/C04-stateless-jwt-rbac.md) | [Q5, Q6](./interview-qa.md#q5-how-does-stateless-jwt-rbac-work-in-securityconfig) |
 | **B5** | Dynamic Criteria Search & Async Audit Architecture | [C05](../guide-backend/C05-async-audit-and-search.md) | [Q7](./interview-qa.md#q7-how-do-dynamic-search-and-async-audit-logging-work) |
 | **B6** | View-Only Multi-Media Content Previewer | [C06](../guide-backend/C06-inline-media-previewer.md) | [Q8–Q11](./interview-qa.md#q8-why-resourceregion-and-http-206-partial-content-instead-of-byte-or-base64-json) |
+| **B7** | Expiring Share Links & Live Async Audit | [C07](../guide-backend/C07-expiring-shares-and-async-audit.md) | [Q12–Q13](./interview-qa.md#q12-why-add-v2__add_share_expiry-with-a-partial-index-and-return-410-gone) |
+| **B8** | CAS Concurrency & Idempotency-Key | [C08](../guide-backend/C08-cas-concurrency-and-idempotency.md) | [Q14–Q16](./interview-qa.md#q14-why-use-postgresql-insert--on-conflict-do-update-instead-of-java-synchronized) |
 
 ---
 
 ## 5. Future Roadmap (Not Yet Implemented — Keep Separate!)
 
 All items in [IDEA.md](file:///home/rzn/Projects/filevault_java/IDEA.md) (Tiers 1–6) are **planned enhancements**, **not** current capabilities:
-- **Near-Term**: 1M-request load testing (`IDEA #2`), Expiring share links + `@EnableAsync` audit wiring (`IDEA #12`), Automated tests & CI/CD (`IDEA #20`). *(Note: `IDEA #1` Content Previewer is now implemented — see [C06](../guide-backend/C06-inline-media-previewer.md).)*
+- **Near-Term**: Redis distributed caching & rate limiting (`IDEA #17`), HTTP `ETag` conditional caching (`IDEA #27`), Automated tests & CI/CD (`IDEA #20`). *(Completed: `IDEA #1` [C06], `IDEA #12` [C07], `IDEA #28` [C08].)*
 - **Cloud & SaaS**: S3/MinIO + Presigned URLs (`IDEA #3`), Redis distributed rate limiting (`IDEA #17`), Embeddable Storage BaaS Plugin (`IDEA #21`).
 - **Novel Differentiators**: AI/RAG PII Pseudonymization (`IDEA #22`), Zero-Retention KYC Dropzone (`IDEA #23`), Digital Notary & Hash-Chained Audit Ledger (`IDEA #24`).
 
@@ -88,5 +92,5 @@ All items in [IDEA.md](file:///home/rzn/Projects/filevault_java/IDEA.md) (Tiers 
 
 1. **Always explain the 2-table CAS split first**: `file_contents` owns physical bytes + `sha256_hash` + `reference_count`; `user_files` owns per-user `filename`, `folder_id`, `visibility`, and quota accounting.
 2. **Know the filter chain order**: `JwtAuthenticationFilter` runs **before** `RateLimitFilter` so authenticated requests are throttled by `user:<username>` instead of shared NAT IPs.
-3. **Be honest about current single-node limits**: Bucket4j `ConcurrentHashMap` and `./storage` local disk work on 1 instance; multi-instance horizontal scaling requires Redis + S3/MinIO + pessimistic/unique-retry CAS locking.
-4. **Know the exact current audit & MIME boundaries**: `AuditService` (`@Async`) and `MimeTypeDetector.isMimeTypeConsistent` exist in the codebase, while `@EnableAsync` and automatic upload caller/rejection wiring are next-step enhancements.
+3. **Be honest about current single-node limits**: Bucket4j `ConcurrentHashMap` and `./storage` local disk work on 1 instance; multi-instance horizontal scaling requires Redis (`IDEA #17`) + S3/MinIO (`IDEA #3`), while PostgreSQL `ON CONFLICT DO UPDATE` and `PESSIMISTIC_WRITE` already make CAS dedup/delete safe across multiple nodes!
+4. **Know the exact current audit & MIME boundaries**: `@EnableAsync` and `ShareService`/`FileService` audit logging are now live; `MimeTypeDetector.isMimeTypeConsistent` is defined for optional strict mismatch rejection on upload.

@@ -277,6 +277,20 @@ Suppose Alice deletes `A` and Bob deletes `B` (both pointing to `content_id = X`
 
 ---
 
+Q-15: Can I learn and build real features using **Spring AI** inside Secure File Vault? What features fit best?
+
+### Yes — Secure File Vault Is an Ideal Project for Spring AI!
+Because you already store PDFs, text, and metadata in **PostgreSQL**, Spring AI plugs in cleanly (using **free local Ollama** or **Gemini/OpenAI** via `ChatClient` + `EmbeddingModel` + **`pgvector`** inside your existing PostgreSQL container):
+
+1. **AI Semantic Search & "Ask Your Vault" RAG (`pgvector` + Spring AI `QuestionAnswerAdvisor`)**:
+   - Extract text from uploaded PDFs/TXT on `@Async` background threads, chunk them with Spring AI `TokenTextSplitter`, store vector embeddings in PostgreSQL (`pgvector`), and let users ask *"Summarize my rental contract"* or *"Find invoices over \$500"*—strictly scoped to `user_id` so Alice never searches Bob's files!
+2. **Auto-Tagging on Upload (Upgrades `IDEA #13`)**:
+   - Automatically generate 3–5 `file_tags` (`#tax`, `#resume`, `#medical`) using Spring AI Structured Output (`BeanOutputConverter`) right after upload!
+3. **Zero-Trust AI/RAG Firewall (`IDEA #22`)**:
+   - Combine PII pseudonymization (`Client_Alpha_1`) with Spring AI `ChatClient` so LLMs reason over sensitive files without ever seeing real PII.
+
+---
+
 Q-9: Give me a simple, non-technical big-picture summary of what I am actually building in Idea #12 before diving into the tech details.
 
 ### The 2 Things You Are Building (Product View)
@@ -320,4 +334,29 @@ Q-11: Why do we even need to think about `@Transactional(readOnly = true)` when 
 
 ### Extra Interview Bonus
 Because `AuditService.logEvent(...)` catches exceptions in a `try/catch`, forgetting `@EnableAsync` would cause `previewSharedFile(...)` audit writes to **fail silently in logs** instead of saving to PostgreSQL!
+
+---
+
+Q-16: What does "stale" mean in `@CacheEvict` (does it delete user files?), and why do we have BOTH `@CacheEvict` AND a 60-second TTL in Redis?
+
+### 1. "Stale" Does NOT Mean Deleting Any User Files!
+- **"Stale" simply means OUTDATED!**
+- **Scoreboard Whiteboard Analogy**:
+  - Imagine Redis is a **scoreboard whiteboard** showing `Total Files = 5`.
+  - 10 seconds later, Alice uploads a 6th file into PostgreSQL (real DB now has **`6`** files).
+  - If we don't erase the whiteboard, Redis **still shows `5`**—that outdated number `5` is called **"stale data"**!
+  - `@CacheEvict` **only erases the cached number from Redis RAM**—it NEVER touches or deletes any user's actual file in PostgreSQL or `./storage/`!
+
+### 2. Why Have BOTH `@CacheEvict` AND a `60-Second TTL`?
+| Mechanism | When It Runs | Why We Need It |
+| :--- | :--- | :--- |
+| **`@CacheEvict`** *(Event-Driven)* | **Immediately** when `uploadFile`, `deleteFile`, or `deleteAnyFile` finishes. | Keeps the admin dashboard **100% real-time**—the instant Alice uploads file #6, Redis is cleared so the next admin request recalculates `6`. |
+| **`60-Second TTL`** *(Safety Net)* | Automatically **60 seconds** after writing to Redis. | If someone edits PostgreSQL directly via `psql`, or another microservice updates a row without calling `FileService`, Redis won't stay wrong forever—it self-heals within 60s! |
+
+---
+
+Q-17: Why does VS Code still show `Missing artifact com.bucket4j:bucket4j_jdk17-lettuce:jar:8.14.1` in `pom.xml` even though I changed it to `8.23.0` and `./mvnw spring-boot:run` works?
+
+- **Stale IDE Cache**: VS Code's Java Language Server (`redhat.java`) caches the previous Maven dependency graph in memory and does not always re-run Maven resolution automatically after `pom.xml` edits.
+- **Fix in VS Code**: Press `Ctrl+Shift+P` $\rightarrow$ run **`Java: Clean Java Language Server Workspace`** (or **`Java: Reload Projects`**) so the IDE re-reads `pom.xml` (`8.23.0`) from `~/.m2/repository/`.
 

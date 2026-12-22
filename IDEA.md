@@ -11,8 +11,8 @@
 | **#1** | View-Only Multi-Media Content Previewer (`READ` + `206` Range + `viewer.html`) | **[x] Done** *(2026-12-12)* |
 | **#12** | Expiring Share Links (`V2` Migration + `410 Gone`) & Live `@EnableAsync` Audit Trail *(Part 1)* | **[x] Done** *(2026-12-16)* |
 | **#28** | CAS Upload Concurrency Race Protection & `Idempotency-Key` | **[x] Done** *(2026-12-19)* |
-| **#17** | Redis Distributed Caching (`@Cacheable`/`@CacheEvict`) & Distributed Rate Limiting | [ ] Next (#1 in SDE-1 Order) |
-| **#27** | HTTP Conditional Caching (`ETag` + `304 Not Modified` + `immutable`) | [ ] Next (#3 in SDE-1 Order) |
+| **#17** | Redis Distributed Caching (`@Cacheable`/`@CacheEvict`) & Distributed Rate Limiting | **[x] Done** *(2026-12-22)* |
+| **#27** | HTTP Conditional Caching (`ETag` + `304 Not Modified` + `immutable`) | [ ] Next (#1 in SDE-1 Order) |
 | **#20** | Enterprise Testing Pyramid (`JUnit 5` + `Mockito` + `Testcontainers`) & CI/CD | [ ] Next (#4 in SDE-1 Order) |
 | **#3** | Cloud Object Storage (AWS S3 / MinIO) + Presigned URLs | [ ] Planned (#5 in SDE-1 Order) |
 | **#6** | Soft Delete, Trash Bin & `@Scheduled` Background Garbage Collector | [ ] Planned (#6 in SDE-1 Order) |
@@ -217,11 +217,11 @@ Validate that the Secure File Vault can sustain high concurrency and **1,000,000
 - **The Feature**: Let startup customers register webhook URLs to receive real-time events (`file.uploaded`, `file.infected`, `file.shared`). Guarantee delivery using the **Transactional Outbox Pattern** (save event in DB inside the same transaction $\rightarrow$ worker sends HTTP POST with **`X-Vault-Signature` HMAC-SHA256** + exponential backoff retries).
 - **What It Teaches**: Dual-write problem solved cleanly, Outbox pattern, webhook signing, exponential backoff with jitter.
 
-### 💡 Idea #17: Distributed Caching & Rate Limiting with Redis (Horizontal Scaling)
-- **The Feature**: Run **2+ instances** of FileVault behind an **Nginx / Docker Load Balancer**.
-  - Move Bucket4j's token buckets from local RAM (`ConcurrentHashMap`) into **Redis (`bucket4j-redis`)** so rate limits work accurately across *all* servers!
-  - Cache hot metadata (`@Cacheable`) like user profiles and folder trees in Redis with cache invalidation (`@CacheEvict`) on updates.
-- **What It Teaches**: Why single-server RAM caches fail when scaling horizontally, Redis TTLs, Cache-Aside pattern, Nginx load balancing + TLS termination.
+### [x] 💡 Idea #17: Distributed Caching & Rate Limiting with Redis *(Completed 2026-12-22)*
+- **Completed**:
+  - Added `redis:7-alpine` (`filevault_redis`) in `docker-compose.yml`, `spring-boot-starter-data-redis` + `bucket4j_jdk17-lettuce:8.23.0` in `pom.xml`, and `spring.data.redis` in `application.yaml`.
+  - Created `RedisConfig.java` (`@EnableCaching`, 60s JSON `RedisCacheConfiguration`, explicit `RedisCacheManager`, Lettuce `ProxyManager<String>` with TTL).
+  - Upgraded `RateLimitService.java` to Redis `ProxyManager`, added `@Jacksonized` on `StorageStatsResponse`, `@Cacheable("systemStats", sync = true)` on `AdminService`, and `@CacheEvict` on `FileService` & `AdminService`.
 
 ### 💡 Idea #18: Transactional Email Service (SMTP / Mailhog / AWS SES)
 - **The Feature**: Send asynchronous emails (via `@Async` + **Mailpit/Mailhog** in Docker for local testing) for email verification on signup, forgot/reset password links, quota 90% warnings, and *"Alice shared a file with you"* notifications.

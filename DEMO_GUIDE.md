@@ -472,3 +472,41 @@ docker exec -it (docker ps -qf "ancestor=postgres:16-alpine") psql -U vault_user
 3. Click **Execute** a second time with the **same** `Idempotency-Key: swagger-retry-1` $\rightarrow$ confirm the **exact same `data.file.id`** is returned without `409 Conflict` or extra quota used!
 
 > **What to say**: *"PostgreSQL `INSERT ... ON CONFLICT DO UPDATE RETURNING reference_count` eliminates simultaneous new-hash crashes and Java lost updates across multiple app nodes, `@Lock(PESSIMISTIC_WRITE)` serializes deletes per content row, and `(user_id, idempotency_key)` makes upload retries safe even across server restarts."*
+
+---
+
+### Demo 12: Redis Distributed Caching (`@Cacheable` / `@CacheEvict`) & Distributed Rate Limiting (`IDEA #17`)
+**Goal**: Prove Bucket4j token buckets and `AdminService.getSystemStorageStats()` live inside Redis (`filevault_redis`) as JSON with a 60-second TTL, and immediately evict on file upload/delete.
+
+#### Step 1: Verify Rate-Limit Buckets & Cached Stats in Redis (`fish`)
+```fish
+# 1. Login as Admin (creates/updates Bucket4j key in Redis)
+set ADMIN_TOKEN (curl -s -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"admin2","password":"AdminPassword123!"}' | jq -r '.data.accessToken')
+
+# 2. Fetch system stats (Cache Miss -> queries PostgreSQL, caches JSON in Redis for 60s)
+#    Run redis-cli immediately so the 60s TTL hasn't expired!
+curl -s "http://localhost:8080/api/v1/admin/stats" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" | jq; \
+docker exec -it filevault_redis redis-cli keys '*'; \
+docker exec -it filevault_redis redis-cli ttl "systemStats::SimpleKey []"
+```
+
+#### Step 2: Verify `@CacheEvict` on File Upload
+```fish
+echo "cache evict check "(date) > /tmp/cache_evict.txt
+curl -s -X POST "http://localhost:8080/api/v1/files/upload" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -F "file=@/tmp/cache_evict.txt" | jq '.data.file.id'
+
+# Confirm systemStats key was immediately evicted from Redis!
+docker exec -it filevault_redis redis-cli keys '*systemStats*'
+```
+
+#### Step 3: Swagger UI Walkthrough (`http://localhost:8080/swagger-ui/index.html`)
+1. Authorize as `admin2` (`ROLE_ADMIN`).
+2. Execute **`GET /api/v1/admin/stats`** twice — the second call hits Redis in `< 1 ms` with zero SQL queries.
+3. Upload a file via **`POST /api/v1/files/upload`**, then re-run **`GET /api/v1/admin/stats`** — `totalUserFilesCount` increments immediately because `@CacheEvict` cleared the stale Redis entry!
+
+> **What to say**: *"Moving Bucket4j from JVM `ConcurrentHashMap` to Redis Lua scripts keeps rate limits accurate across horizontal nodes and prevents IP memory leaks via TTL, while `@Cacheable(sync = true)` + `@CacheEvict` + 60s TTL protects PostgreSQL from repeated aggregation queries and Cache Stampedes."*

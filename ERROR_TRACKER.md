@@ -207,6 +207,57 @@ This document records technical issues, errors, environmental collisions, and bu
 - **Key Takeaway**:
   Filter-chain security rejections bypass `@RestControllerAdvice`. Using `curl -i` (headers + body) instead of `-o /dev/null` or `| jq` immediately exposes silent `403`s with `Content-Length: 0`.
 
+---
+
+### [ERR-008] Maven `DependencyResolutionException` on `bucket4j_jdk17-lettuce:8.10.1` (Module Split + `.lastUpdated` Cache)
+
+- **Date**: 2026-12-19
+- **Component**: `filevault/pom.xml`
+- **Symptom**:
+  Running `./mvnw test-compile` failed with:
+  ```text
+  Could not resolve dependencies for project com.filevault:filevault:jar:0.0.1-SNAPSHOT
+  com.bucket4j:bucket4j_jdk17-lettuce:jar:8.10.1 was not found in https://repo.maven.apache.org/maven2
+  This failure was cached in the local repository and resolution is not reattempted until the update interval of central has elapsed
+  ```
+- **Root Cause**:
+  1. **Patch-Release Module Availability**: Bucket4j patch release `8.10.1` published `bucket4j-core`, **but** did not publish `bucket4j_jdk17-lettuce` on Maven Central (split/modular Redis driver artifacts are published consistently in full releases like `8.14.0+` / `8.23.0`).
+  2. **Maven Negative Cache**: Once Maven fails to find an artifact, it writes a `.lastUpdated` marker in `~/.m2/repository` and refuses to re-query Maven Central until `-U` (force update) is passed or a new version is specified.
+- **Resolution**:
+  1. Updated `bucket4j_jdk17-lettuce` in `filevault/pom.xml` to **`8.23.0`** (full release publishing `bucket4j_jdk17-core`, `bucket4j_jdk17-redis-common`, and `bucket4j_jdk17-lettuce` together on Maven Central, while `spring-boot-starter-data-redis` provides `lettuce-core`).
+  2. Ran `./mvnw test-compile` cleanly (`BUILD SUCCESS`).
+- **Key Takeaway**:
+  Not every patch release of a multi-module library publishes every submodule to Maven Central; check Maven Central for the latest full release (`8.23.0`) and use `mvn -U` to bypass `~/.m2` `.lastUpdated` negative caching.
+
+---
+
+### [ERR-009] `NoSuchBeanDefinitionException: No qualifying bean of type 'CacheManager'` With `@EnableCaching` in Spring Boot 4
+
+- **Date**: 2026-12-19
+- **Component**: `RedisConfig.java`, `pom.xml`
+- **Symptom**:
+  Application failed to start after adding `@EnableCaching` and `RedisCacheConfiguration`:
+  ```text
+  NoSuchBeanDefinitionException: No qualifying bean of type 'org.springframework.cache.CacheManager' available:
+  no CacheResolver specified - register a CacheManager bean or remove the @EnableCaching annotation
+  ```
+- **Root Cause**:
+  In Spring Boot 4's modularized starters, `spring-boot-starter-data-redis` does not pull in `spring-boot-starter-cache` auto-configuration (`CacheAutoConfiguration`), so defining `RedisCacheConfiguration` alone does not auto-register a `RedisCacheManager` bean.
+- **Resolution**:
+  Explicitly declare a `CacheManager` (`RedisCacheManager`) `@Bean` inside `RedisConfig.java` wired with Spring Boot's `RedisConnectionFactory` and our `RedisCacheConfiguration`:
+  ```java
+  @Bean
+  public CacheManager cacheManager(
+          RedisConnectionFactory connectionFactory,
+          RedisCacheConfiguration cacheConfiguration) {
+      return RedisCacheManager.builder(connectionFactory)
+              .cacheDefaults(cacheConfiguration)
+              .build();
+  }
+  ```
+- **Key Takeaway**:
+  `@EnableCaching` activates `@Cacheable`/`@CacheEvict` AOP interception, which strictly requires a `CacheManager` bean (`RedisCacheManager`) in the `ApplicationContext`.
+
 
 
 

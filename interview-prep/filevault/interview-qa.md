@@ -22,6 +22,8 @@ Java 27 + Spring Boot + Spring Security (JWT) + PostgreSQL + Flyway + Apache Tik
 - **Stateless JWT Security & Granular Sharing:** Built stateless HMAC-signed JWT authentication (`SessionCreationPolicy.STATELESS`), `BCrypt` password hashing, `ROLE_ADMIN` endpoint isolation, and `ShareService` access gates distinguishing owner, `PUBLIC`, `READ`, and `DOWNLOAD` permissions with atomic download-counter tracking.
 - **Dynamic Search & Compliance Schema:** Modeled versioned `PostgreSQL` migrations via `Flyway` (`V1__initial_schema.sql`), dynamic multi-filter search via JPA `Specification` (`UserFileSpecification`), and a non-repudiation `audit_logs` data layer (`AuditService`, `AuditLogRepository`) for paginated user/file activity queries.
 - **View-Only Multi-Media Content Previewer:** Built an inline preview pipeline (`GET /api/v1/shares/{fileId}/preview`) supporting images, GIFs, PDFs, audio, video, and text for owners, `PUBLIC` files, and `READ`/`DOWNLOAD` shares using `@Transactional(readOnly = true)`, `Content-Disposition: inline`, `ResourceRegion` HTTP `206 Partial Content` (`1 MB` chunks), XSS MIME blocking (`image/svg+xml`, `text/html`), `nosniff`/`no-store` headers, and a zero-build `fetch()` + `Blob` URL viewer (`viewer.html`).
+- **Expiring Share Links & Live Async Audit Trail:** Evolved `file_shares` via `Flyway` `V2__add_share_expiry.sql` (`TIMESTAMP WITH TIME ZONE` + partial index), enforcing `@Future` input validation, lazy read-time expiration (`410 Gone`), and non-blocking `audit_logs` persistence across uploads, shares, previews, downloads, and deletions using `@EnableAsync` + `GET /api/v1/admin/audit-logs`.
+- **Race-Free CAS Uploads & Idempotent Retries:** Eliminated simultaneous-upload `DataIntegrityViolationException` races and Java lost updates by replacing read-modify-write logic with PostgreSQL `INSERT ... ON CONFLICT (sha256_hash) DO UPDATE RETURNING reference_count`, serializing deletions with `@Lock(PESSIMISTIC_WRITE)` (`SELECT ... FOR UPDATE`), and persisting per-user `Idempotency-Key` records (`V3__add_idempotency_keys.sql`).
 
 ---
 
@@ -35,6 +37,8 @@ Java 27 + Spring Boot + Spring Security (JWT) + PostgreSQL + Flyway + Apache Tik
 | **B4** | Stateless JWT & Granular Sharing | `SessionCreationPolicy.STATELESS`, `READ` vs `DOWNLOAD` | How do stateless JWT auth and share permissions enforce access? | **Q5, Q6** | [C04](../guide-backend/C04-stateless-jwt-rbac.md) |
 | **B5** | Dynamic Search & Audit Schema | `Flyway`, `Specification`, `audit_logs` | How does dynamic filtering work without SQL injection, and how is audit logging structured? | **Q7** | [C05](../guide-backend/C05-async-audit-and-search.md) |
 | **B6** | View-Only Multi-Media Previewer | `ResourceRegion`, `206 Partial Content`, `inline`, `nosniff`, `viewer.html` | Why `ResourceRegion` over `byte[]`, why block SVG/HTML, and why `fetch()` + `Blob` URL? | **Q8–Q11** | [C06](../guide-backend/C06-inline-media-previewer.md) |
+| **B7** | Expiring Shares & Async Audit | `V2`, partial index, `410 Gone`, `@EnableAsync` | Why `V2` + partial index, why `410 Gone`, and why `@EnableAsync` matters for `readOnly`? | **Q12–Q13** | [C07](../guide-backend/C07-expiring-shares-and-async-audit.md) |
+| **B8** | CAS Concurrency & Idempotency | `ON CONFLICT DO UPDATE`, `PESSIMISTIC_WRITE`, `Idempotency-Key` | Why PostgreSQL `UPSERT` over `synchronized`, why `FOR UPDATE`, and why `Idempotency-Key`? | **Q14–Q16** | [C08](../guide-backend/C08-cas-concurrency-and-idempotency.md) |
 
 ---
 
@@ -213,6 +217,71 @@ Because previewing does **not** increment `downloadCount` or write any row to Po
 
 ---
 
+### Q12 Why add `V2__add_share_expiry` with a partial index and return `410 Gone`?
+- **Pillar**: B7
+- **Trigger**: *"Evolved `file_shares` via `Flyway` `V2__add_share_expiry.sql` (`TIMESTAMP WITH TIME ZONE` + partial index), enforcing `@Future` input validation, lazy read-time expiration (`410 Gone`)"*
+- **Evaluates**: Schema evolution, PostgreSQL indexing, and REST semantics
+- **Study Link**: [C07 Expiring Shares & Async Audit](../guide-backend/C07-expiring-shares-and-async-audit.md)
+
+**Interviewer Question**: Why create a new `V2__add_share_expiry.sql` file instead of editing `V1__initial_schema.sql`, why use a partial index, and why enforce expiration lazily on read instead of only using a cron job?
+
+**Spoken Answer**:
+Flyway hashes applied migrations in `flyway_schema_history`—editing `V1` causes a checksum mismatch crash at startup, so any schema change must be an immutable `V2__...sql` file. We chose `TIMESTAMP WITH TIME ZONE` to align with UTC `Instant` and added `WHERE expires_at IS NOT NULL` as a PostgreSQL partial index so permanent (`NULL`) shares don't bloat the index. For enforcement, relying solely on an hourly cron job leaves an access window after expiration; checking `share.isExpired()` lazily on every `preview` and `download` guarantees exact-second revocation and returns HTTP `410 Gone` (RFC 9110: resource existed previously and is now expired).
+
+---
+
+### Q13 Why does `@EnableAsync` matter when calling `AuditService` inside `@Transactional(readOnly = true)`?
+- **Pillar**: B7
+- **Trigger**: *"non-blocking `audit_logs` persistence ... using `@EnableAsync`"*
+- **Evaluates**: Spring AOP proxies and transaction thread isolation
+- **Study Link**: [C07 Expiring Shares & Async Audit](../guide-backend/C07-expiring-shares-and-async-audit.md)
+
+**Interviewer Question**: `AuditService.logEvent` already had `@Async`. What happens in PostgreSQL if `@EnableAsync` is missing on `FilevaultApplication` when `previewSharedFile` logs an audit event?
+
+**Spoken Answer**:
+Without `@EnableAsync`, Spring never creates the AOP proxy around `AuditService`, so `@Async` is silently ignored and `logEvent` executes synchronously on the caller's HTTP thread. Because `previewSharedFile` is `@Transactional(readOnly = true)`, PostgreSQL rejects `auditLogRepository.save(...)` with `cannot execute INSERT in a read-only transaction`—which `AuditService`'s `try/catch` would swallow in logs! With `@EnableAsync`, Spring dispatches `logEvent` onto a background thread that does not inherit the HTTP thread's `ThreadLocal` `readOnly = true` transaction, opening a fresh read-write transaction and saving cleanly. We also pass `UUID`/`String` arguments instead of JPA entities to avoid `LazyInitializationException` across threads.
+
+---
+
+### Q14 Why use PostgreSQL `INSERT ... ON CONFLICT DO UPDATE` instead of Java `synchronized`?
+- **Pillar**: B8
+- **Trigger**: *"PostgreSQL `INSERT ... ON CONFLICT (sha256_hash) DO UPDATE RETURNING reference_count`"*
+- **Evaluates**: Distributed concurrency and database atomicity
+- **Study Link**: [C08 CAS Concurrency & Idempotency](../guide-backend/C08-cas-concurrency-and-idempotency.md)
+
+**Interviewer Question**: If two users upload the exact same brand-new file at the exact same millisecond, why not just put `synchronized` on `uploadFile` in Java?
+
+**Spoken Answer**:
+`synchronized` only locks threads inside a **single JVM**—the moment you run two Spring Boot instances behind a load balancer, both servers can still race on `findBySha256Hash` and crash with `DataIntegrityViolationException` or suffer Lost Updates on `reference_count`. Even worse, synchronizing `uploadFile` globally would serialize *unrelated* users uploading completely different files! By running `upsertAndReturnRefCount` in `FileContentRepository` before disk storage, PostgreSQL acquires a row-index lock on `sha256_hash` *only*: Thread A inserts `1` and writes the blob, while Thread B pauses on the conflict, gets `2` once Thread A commits, and skips disk I/O completely.
+
+---
+
+### Q15 Why use `@Lock(LockModeType.PESSIMISTIC_WRITE)` during `deleteFile`?
+- **Pillar**: B8
+- **Trigger**: *"serializing deletions with `@Lock(PESSIMISTIC_WRITE)` (`SELECT ... FOR UPDATE`)"*
+- **Evaluates**: Database locking granularity and delete-vs-upload race conditions
+- **Study Link**: [C08 CAS Concurrency & Idempotency](../guide-backend/C08-cas-concurrency-and-idempotency.md)
+
+**Interviewer Question**: What race condition does `findByIdForUpdate` prevent during `deleteFile`, and what happens if two threads try to delete the exact same `fileId` simultaneously?
+
+**Spoken Answer**:
+`findByIdForUpdate` emits `SELECT ... FROM file_contents WHERE id = ? FOR UPDATE`, locking only that `file_contents` row until `deleteFile` commits. That prevents two simultaneous deletes (Alice and Bob deleting separate `user_files` sharing one blob) from miscounting `reference_count`, and prevents a concurrent upload from incrementing the row while `deleteFile` thinks `reference_count == 0` and unlinks the file from disk. If two threads call `DELETE` on the exact same `fileId` simultaneously, Thread 1 commits the delete; Thread 2's `userFileRepository.delete(userFile); flush();` affects 0 rows, so Hibernate throws `StaleObjectStateException` and rolls back Thread 2—preventing double quota refunds.
+
+---
+
+### Q16 Why put `Idempotency-Key` on `POST /upload` (in PostgreSQL) and not on `DELETE /files/{id}`?
+- **Pillar**: B8
+- **Trigger**: *"persisting per-user `Idempotency-Key` records (`V3__add_idempotency_keys.sql`)"*
+- **Evaluates**: REST semantics, idempotency, and persistence trade-offs
+- **Study Link**: [C08 CAS Concurrency & Idempotency](../guide-backend/C08-cas-concurrency-and-idempotency.md)
+
+**Interviewer Question**: Why store `(user_id, idempotency_key)` in PostgreSQL instead of a `ConcurrentHashMap`, and why didn't you add `Idempotency-Key` to `DELETE /files/{id}`?
+
+**Spoken Answer**:
+An in-memory `ConcurrentHashMap` loses all keys on server restart and fails behind a load balancer if a retry hits a different instance. Persisting `UNIQUE (user_id, idempotency_key)` in PostgreSQL survives restarts, works across nodes, and scopes keys per user so two users never collide. We normalize (`trim()`) the header identically on lookup and insert inside the same `@Transactional` upload method, returning the original `UploadResponse` on retries without re-writing disk or double-charging quota. We don't need `Idempotency-Key` on `DELETE /files/{id}` because `DELETE` targets one exact `UUID` and is naturally idempotent—retrying it can never delete a second file.
+
+---
+
 ## Source Evidence Index
 
 | Topic | Verified Relative Path & Symbol | Maps To |
@@ -226,3 +295,5 @@ Because previewing does **not** increment `downloadCount` or write any row to Po
 | Granular Share & Public Access | `filevault/src/main/java/com/filevault/modules/share/service/ShareService.java`, `ShareController.java` | B4 / Q6 / C04 |
 | Audit Trail Entity & Service | `filevault/src/main/java/com/filevault/modules/audit/service/AuditService.java`, `FilevaultApplication.java` | B5 / Q7 / C05 |
 | Inline Multi-Media Previewer & Range Streaming | `ShareService.java` (`BLOCKED_PREVIEW_MIME_TYPES` L44, `previewSharedFile` L315), `ShareController.java` (`PREVIEW_CHUNK_SIZE_BYTES` L61, `previewSharedFile` L179, `buildPreviewResponse` L249), `SecurityConfig.java` (L102), `RateLimitFilter.java` (L89), `static/viewer.html` | B6 / Q8–Q11 / C06 |
+| Expiring Share Links & Live Async Audit | `V2__add_share_expiry.sql` (`L7–L15`), `FileShare.java` (`isExpired` `L118`), `ShareRequest.java` (`@Future` `L49`), `FilevaultApplication.java` (`@EnableAsync`), `ShareService.java` (`L237–L376`), `AdminController.java` (`getAuditLogs` `L140`) | B7 / Q12–Q13 / C07 |
+| CAS Concurrency & Idempotency-Key | `V3__add_idempotency_keys.sql` (`L7–L18`), `IdempotencyKey.java`, `IdempotencyKeyRepository.java`, `FileContentRepository.java` (`upsertAndReturnRefCount`, `findByIdForUpdate`), `FileService.java` (`L119–L285`, `L384–L420`), `FileController.java` (`L87–L98`) | B8 / Q14–Q16 / C08 |

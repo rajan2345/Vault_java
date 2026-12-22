@@ -9,8 +9,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import io.github.bucket4j.BucketConfiguration;
+import io.github.bucket4j.distributed.proxy.ProxyManager;
 
 /**
  * Service managing client request rate limiting using the Token Bucket
@@ -43,10 +43,10 @@ public class RateLimitService {
     private final StorageProperties storageProperties;
 
     /**
-     * Thread-safe in-memory cache mapping client identity keys to their active
-     * token buckets.
+     * Distributed Bucket4j proxy manager storing token buckets in Redis via
+     * Lettuce.
      */
-    private final Map<String, Bucket> buckets = new ConcurrentHashMap<>();
+    private final ProxyManager<String> proxyManager;
 
     /**
      * Attempts to consume a single token from the bucket associated with the
@@ -75,14 +75,15 @@ public class RateLimitService {
     }
 
     /**
-     * Resolves the {@link Bucket} for the specified key, creating a new bucket if
-     * one does not exist.
+     * Resolves a distributed {@link Bucket} stored in Redis for the specified
+     * client key.
      *
-     * @param key the client identifier
-     * @return the active {@link Bucket} for this client
+     * @param key the client identifier (e.g. {@code "user:alice"} or
+     *            {@code "ip:127.0.0.1"})
+     * @return the Redis-backed {@link Bucket} for this client
      */
     public Bucket resolveBucket(String key) {
-        return buckets.computeIfAbsent(key, this::createBucket);
+        return proxyManager.builder().build(key, this::createBucketConfiguration);
     }
 
     /**
@@ -97,28 +98,19 @@ public class RateLimitService {
     }
 
     /**
-     * Creates a new {@link Bucket} configured according to
+     * Builds the {@link BucketConfiguration} from
      * {@link StorageProperties.RateLimit}.
-     *
-     * <p>
-     * Uses greedy refill strategy to smoothly replenish tokens across the
-     * configured duration window.
-     *
-     * @param key the client identifier (used for logging)
-     * @return a newly initialized {@link Bucket}
+     * Passed lazily as a supplier so it is only evaluated when initializing a
+     * bucket.
      */
-    private Bucket createBucket(String key) {
+    private BucketConfiguration createBucketConfiguration() {
         StorageProperties.RateLimit config = storageProperties.getRateLimit();
-
-        log.debug("Initializing new Bucket4j token bucket for key [{}] with capacity [{}] and refill rate [{}/{}s]",
-                key, config.getCapacity(), config.getRefillTokens(), config.getRefillDurationSeconds());
-
         Bandwidth limit = Bandwidth.builder()
                 .capacity(config.getCapacity())
                 .refillGreedy(config.getRefillTokens(), Duration.ofSeconds(config.getRefillDurationSeconds()))
                 .build();
 
-        return Bucket.builder()
+        return BucketConfiguration.builder()
                 .addLimit(limit)
                 .build();
     }

@@ -413,3 +413,82 @@ The controller is the **HTTP Entry Door**. Adding `@RequestHeader(value = "Idemp
 ### 2. Why Put `Idempotency-Key` in an HTTP Header Instead of the Multipart Body?
 1. **Standard REST Convention** (used by Stripe, PayPal, and AWS): Request payloads describe *what* you are uploading; HTTP headers carry *transport/retry metadata*!
 2. **Easy Proxy/Gateway Inspection**: API gateways and filters can inspect `Idempotency-Key` without parsing a 50 MB multipart file stream.
+
+---
+
+## Idea #17 — File 1: `docker-compose.yml` (Adding `redis:7-alpine`)
+
+### 1. Core Concept & Real-World Analogy
+Right now, `docker-compose.yml` only starts **1 container** (`filevault-postgres`).
+Adding **`redis:7-alpine`** gives your Spring Boot app a **second specialized helper container**:
+- **PostgreSQL** = Your permanent filing cabinet on disk (ACID tables, foreign keys, migrations).
+- **Redis** = Your ultra-fast whiteboard in RAM (cached stats + shared Bucket4j rate-limit buckets across multiple app servers).
+
+### 2. Line-by-Line Breakdown
+| YAML Setting | What It Does & Why It Matters |
+| :--- | :--- |
+| `image: redis:7-alpine` | Lightweight (~30 MB) official Redis 7 image on Alpine Linux. |
+| `container_name: filevault-redis` | Gives the container a clean, predictable name (just like `filevault-postgres`). |
+| `ports: - "6379:6379"` | Exposes Redis's standard port `6379` to `localhost:6379` so Spring Boot can connect. |
+| `command: ["redis-server", "--appendonly", "yes"]` | Enables AOF persistence so cached keys/buckets survive a quick container restart if needed. |
+| `healthcheck: redis-cli ping` | Docker verifies Redis actually responds `PONG` before marking the container `healthy`. |
+
+---
+
+## Idea #17 — File 2: `pom.xml` & `application.yaml` (Wiring Spring Data Redis & Bucket4j Lettuce)
+
+### 1. What These Two Files Do as a Whole
+- **`filevault/pom.xml`** downloads the Java libraries Spring Boot needs to talk to Redis:
+  1. `spring-boot-starter-data-redis`: Gives Spring Cache (`@Cacheable`/`@CacheEvict`), `RedisCacheManager`, and the **Lettuce** async/non-blocking Redis driver.
+  2. `bucket4j_jdk17-lettuce` (`8.10.1`): Bridges Bucket4j's token-bucket math directly onto Lettuce so rate-limit buckets live in Redis instead of JVM RAM. *(Replacing `bucket4j-core` avoids duplicate core classes on the classpath!)*
+- **`application.yaml`** tells Spring Boot where the Redis server lives (`localhost:6379`) and sets a fast `2s` command timeout so a Redis hiccup never hangs Tomcat threads forever.
+
+### 2. Why Lettuce Over Jedis?
+- **Jedis**: Blocking I/O; not thread-safe on a single connection (requires pooling).
+- **Lettuce** *(Spring Boot's default)*: Built on **Netty** non-blocking I/O—one connection is thread-safe across hundreds of Tomcat threads!
+
+---
+
+## Idea #17 — File 3: `RedisConfig.java` (Spring Cache JSON Config + Bucket4j Lettuce `ProxyManager`)
+
+### 1. What This File Does as a Whole (The Big Picture)
+`RedisConfig.java` is the **central Redis wiring hub** for your Spring Boot app. It configures **two** production-grade beans:
+1. **`RedisCacheConfiguration` (for `@Cacheable` / `@CacheEvict`)**:
+   - Sets a **60-second TTL** (`Duration.ofSeconds(60)`) so cached stats never stay stale forever even if an eviction is missed.
+   - Configures **JSON serialization** (`GenericJacksonJsonRedisSerializer` / `RedisSerializationContext`) instead of ugly unreadable Java binary serialization (`JdkSerializationRedisSerializer`), so you can inspect cached values directly in `redis-cli`!
+2. **`ProxyManager<String>` (for Bucket4j Distributed Rate Limiting)**:
+   - Opens one thread-safe Lettuce connection (`RedisClient` $\rightarrow$ `StatefulRedisConnection<String, byte[]>`) to `localhost:6379` and hands it to Bucket4j's `LettuceBasedProxyManager`.
+   - Sets `ExpirationAfterWriteStrategy.basedOnTimeForRefillingBucketUpToMax(...)` so Redis **automatically deletes** inactive IP buckets after their refill window—zero memory leaks!
+
+### 2. Why `RedisCodec.of(StringCodec.UTF8, ByteArrayCodec.INSTANCE)`?
+Bucket4j stores each key as a readable UTF-8 string (e.g., `"user:alice"` or `"ip:127.0.0.1"`), while storing the bucket's internal token state as compact raw `byte[]` for maximum speed in Lua scripts!
+
+### 3. Why `destroyMethod = "shutdown"`?
+When Spring Boot stops (`Ctrl+C`), calling `shutdown()` on `RedisClient` cleanly closes Netty event-loop threads and TCP sockets to Redis without leaking connections!
+
+---
+
+## Idea #17 — File 4: `RateLimitService.java` (Upgrading `ConcurrentHashMap` to Redis `ProxyManager`)
+
+### 1. What This Change Does as a Whole
+Before: `RateLimitService` stored every user/IP's `Bucket` inside a local JVM `ConcurrentHashMap`.
+Now: `RateLimitService` delegates bucket storage to **`ProxyManager<String>`** (configured in `RedisConfig.java`):
+- `proxyManager.builder().build(key, this::createBucketConfiguration)` returns a **distributed `Bucket`** whose state lives inside **Redis**, not JVM RAM!
+- **Zero changes needed in `RateLimitFilter.java`**: Because Redis-backed `Bucket` implements the exact same `io.github.bucket4j.Bucket` interface, `RateLimitFilter` keeps calling `rateLimitService.tryConsume(clientKey)` unchanged!
+
+### 2. Why `Supplier<BucketConfiguration>` (`this::createBucketConfiguration`)?
+`proxyManager.builder().build(key, supplier)` **only** calls `createBucketConfiguration()` if Redis doesn't already have a bucket for `key`—or when initializing it lazily—avoiding wasted object allocations on every single HTTP request!
+
+---
+
+## Idea #17 — File 5: `AdminService.java` & `FileService.java` (`@Cacheable` + `@CacheEvict`)
+
+### 1. Core Concept (Cache-Aside + Cache Invalidation)
+- **`@Cacheable("systemStats")`** on `AdminService.getSystemStorageStats()`:
+  1. First call (**Cache Miss**): Runs the 4 PostgreSQL queries, stores the JSON result in Redis under key `systemStats::SimpleKey []` with a **60-second TTL** (`RedisConfig`), and returns it.
+  2. Next call within 60s (**Cache Hit**): Spring's Cache AOP proxy reads JSON directly from Redis in `< 1 ms` and **skips the database completely**!
+- **`@CacheEvict(value = "systemStats", allEntries = true)`** on `FileService.uploadFile(...)`, `FileService.deleteFile(...)`, and `AdminService.deleteAnyFile(...)`:
+  - Whenever any user uploads or deletes a file, Spring immediately deletes the stale `systemStats` key from Redis **after** the method succeeds—so the admin dashboard never shows stale file counts!
+
+### 2. Why `sync = true` Is Helpful (Cache Stampede Defense)
+Adding `@Cacheable(value = "systemStats", sync = true)` ensures that if the 60s TTL expires and 100 admins refresh at the exact same millisecond, **only 1 thread** queries PostgreSQL while the other 99 wait for the newly cached Redis value!
